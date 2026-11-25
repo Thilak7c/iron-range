@@ -7,6 +7,8 @@ const VIEWS = {
   lake: [-330, 40, 120, -560, 0, -60],
   far: [40, 25, -120, 0, 10, -500],
   ground: [3, 2.2, 262, 0, 2, 200],
+  tank: [-7.5, 2.2, 242, 0, 1.0, 250.5],
+  tankRear: [6, 3.2, 259, 0, 1.2, 249],
 };
 module.exports = async (page, ctx) => {
   const out = {};
