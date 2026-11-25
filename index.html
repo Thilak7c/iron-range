@@ -36,6 +36,24 @@
   #lockHint .lh-s { margin-top: 6px; color: var(--dim); font-size: 14px; }
   #turretInd { position: fixed; left: 14px; bottom: 64px; z-index: 4; background: var(--hud); border: 1px solid var(--line); border-radius: 8px; }
   label.dev { display: flex; align-items: center; gap: 6px; font: 13px var(--sans); color: var(--ink); background: var(--hud-strong); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
+  #scope { position: fixed; inset: 0; z-index: 3; pointer-events: none;
+    background: radial-gradient(circle at 50% 50%, rgba(0,0,0,0) 0, rgba(0,0,0,0) 41vmin, rgba(4,6,5,0.55) 41.3vmin, rgba(4,6,5,0.94) 43vmin); }
+  #scope svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #scope svg line { stroke: rgba(10,12,10,0.9); stroke-width: 2; }
+  #scope svg line.thin { stroke-width: 1; }
+  #scope svg text { fill: rgba(10,12,10,0.9); font: 700 13px var(--mono); }
+  #scope svg .dot { fill: #ff5a3c; }
+  #scope.on svg line { stroke: #b8121c; }
+  #scope .scope-info { position: absolute; left: 50%; bottom: 7vh; transform: translateX(-50%); color: var(--accent); font: 700 14px var(--mono); letter-spacing: .15em; }
+  #crosshair { position: fixed; left: 50%; top: 50%; width: 0; height: 0; z-index: 3; pointer-events: none; }
+  #crosshair div { position: absolute; background: rgba(240,245,235,0.92); box-shadow: 0 0 2px rgba(0,0,0,0.8); }
+  #crosshair .ch-l, #crosshair .ch-r { top: -1px; width: 12px; height: 2px; } #crosshair .ch-l { left: -19px; } #crosshair .ch-r { left: 7px; }
+  #crosshair .ch-t, #crosshair .ch-b { left: -1px; width: 2px; height: 12px; } #crosshair .ch-t { top: -19px; } #crosshair .ch-b { top: 7px; }
+  #crosshair .ch-dot { left: -1.5px; top: -1.5px; width: 3px; height: 3px; border-radius: 50%; }
+  #crosshair.on div { background: var(--good); }
+  #gunMarker { position: fixed; left: -9px; top: -9px; width: 18px; height: 18px; border: 2px solid rgba(242,179,61,0.9); border-radius: 50%; z-index: 3; pointer-events: none; }
+  .hud-box { position: fixed; z-index: 4; padding: 6px 12px; border-radius: 8px; background: var(--hud); border: 1px solid var(--line); font: 700 15px var(--mono); color: var(--ink); }
+  #rangeBox { right: 14px; bottom: 14px; }
   .toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 6; padding: 10px 22px; border-radius: 8px;
     background: var(--hud-strong); border: 1px solid var(--accent); color: var(--accent); font: 700 18px var(--sans); letter-spacing: .08em; pointer-events: none; }
 </style>
@@ -52,6 +70,10 @@
 <div id="edgeMsg" class="toast hidden">Edge of the range</div>
 <div id="lockHint" class="hidden"><div class="lh-box"><div class="lh-t">Click to take control</div><div class="lh-s">Mouse aims the turret · Left click fires · Esc pauses</div></div></div>
 <canvas id="turretInd" width="96" height="96"></canvas>
+<div id="scope" class="hidden"><svg id="scopeSvg" xmlns="http://www.w3.org/2000/svg"></svg><div class="scope-info">SIGHT <span id="zoomVal">1×</span></div></div>
+<div id="crosshair" class="hidden"><div class="ch-l"></div><div class="ch-r"></div><div class="ch-t"></div><div class="ch-b"></div><div class="ch-dot"></div></div>
+<div id="gunMarker" class="hidden"></div>
+<div id="rangeBox" class="hud-box">RNG <span id="rangeVal">----</span></div>
 <div id="devbar"><button id="gfxBtn">Graphics: High</button>
   <label class="dev">Sensitivity <input id="sensDev" type="range" min="0.2" max="3" step="0.05"></label>
   <label class="dev"><input id="invDev" type="checkbox"> Invert Y</label></div>
@@ -105,6 +127,13 @@ const CFG = {
     ELEV_MIN: -8, ELEV_MAX: 20,
     MOUSE_RAD_PER_PX: 0.0021, // aim change per mouse pixel at sensitivity 1
     AIM_PITCH_MIN: -25, AIM_PITCH_MAX: 30,
+  },
+  GRAVITY: 9.81,
+  SHELL: {
+    SPEED: 400,              // muzzle velocity (m/s, game-tuned)
+    MAX_TIME: 9,             // seconds before a shell is discarded
+    STEP: 1 / 240,           // integration sub-step (s) — 1.7 m per step at muzzle speed
+    WIND_HARD: 0.45,         // m/s² of sideways drift on Hard (scaled by wind strength)
   },
 };
 
@@ -625,8 +654,63 @@ function stepTurret(t, wantYaw, wantPitch, dt) {
   return t;
 }
 
+// ---------------------------------------------------------------------------
+// RAYCAST + BALLISTICS
+// ---------------------------------------------------------------------------
+// March a ray over the terrain, then refine by bisection. Returns distance or -1.
+function raycastTerrain(world, ox, oy, oz, dx, dy, dz, maxDist = 2500) {
+  let t = 0, prevT = 0;
+  while (t < maxDist) {
+    const x = ox + dx * t, y = oy + dy * t, z = oz + dz * t;
+    const gap = y - world.heightAt(x, z);
+    if (gap < 0) {
+      let a = prevT, b = t;
+      for (let k = 0; k < 24; k++) { const m = (a + b) / 2; if (oy + dy * m - world.heightAt(ox + dx * m, oz + dz * m) < 0) b = m; else a = m; }
+      return (a + b) / 2;
+    }
+    prevT = t;
+    t += clamp(gap * 0.6, 0.5, 12);
+  }
+  return -1;
+}
+// Shell state: position, velocity, time. Exact for constant acceleration (gravity + wind drift).
+function createShell(x, y, z, dx, dy, dz, speed = CFG.SHELL.SPEED) {
+  return { x, y, z, vx: dx * speed, vy: dy * speed, vz: dz * speed, t: 0, ox: x, oy: y, oz: z };
+}
+function stepShell(sh, dt, wind) {
+  const ax = wind ? wind.x : 0, az = wind ? wind.z : 0, ay = -CFG.GRAVITY;
+  sh.x += sh.vx * dt + 0.5 * ax * dt * dt; sh.y += sh.vy * dt + 0.5 * ay * dt * dt; sh.z += sh.vz * dt + 0.5 * az * dt * dt;
+  sh.vx += ax * dt; sh.vy += ay * dt; sh.vz += az * dt; sh.t += dt;
+}
+// Fly a shell until it meets the ground (groundFn) — used by tests, the impact predictor and the sight marks.
+function simulateShell(x, y, z, dx, dy, dz, groundFn, wind, maxT = CFG.SHELL.MAX_TIME) {
+  const sh = createShell(x, y, z, dx, dy, dz), dt = CFG.SHELL.STEP * 4;
+  let px = x, py = y, pz = z;
+  while (sh.t < maxT) {
+    px = sh.x; py = sh.y; pz = sh.z;
+    stepShell(sh, dt, wind);
+    if (sh.y < groundFn(sh.x, sh.z)) {
+      let a = 0, b = 1;                                   // bisection along the last segment
+      for (let k = 0; k < 20; k++) { const m = (a + b) / 2; const yy = py + (sh.y - py) * m, xx = px + (sh.x - px) * m, zz = pz + (sh.z - pz) * m; if (yy < groundFn(xx, zz)) b = m; else a = m; }
+      const m = (a + b) / 2;
+      return { x: px + (sh.x - px) * m, y: py + (sh.y - py) * m, z: pz + (sh.z - pz) * m, t: sh.t - dt * (1 - m), hit: true };
+    }
+  }
+  return { x: sh.x, y: sh.y, z: sh.z, t: sh.t, hit: false };
+}
+// Elevation (radians) that lands a shell at horizontal range R on flat ground (shooter height h0 above it).
+function elevationForRange(R, h0 = 0) {
+  let lo = -10 * DEG, hi = 30 * DEG;
+  for (let k = 0; k < 40; k++) {
+    const m = (lo + hi) / 2, r = simulateShell(0, h0, 0, 0, Math.sin(m), Math.cos(m), () => 0);
+    if (Math.hypot(r.x, r.z) < R) lo = m; else hi = m;
+  }
+  return (lo + hi) / 2;
+}
+
 const __core = { CFG, clamp, lerp, smoothstep, DEG, wrapAngle, mulberry32, makeNoise2D, sampleCurve, buildLayout, buildWorld, applyWorldEdge, segDist, makeColliderGrid,
-  approach, createTankState, tankContactHeights, tankPlaneY, settleTank, stepTank, createTurretState, stepTurret };
+  approach, createTankState, tankContactHeights, tankPlaneY, settleTank, stepTank, createTurretState, stepTurret,
+  raycastTerrain, createShell, stepShell, simulateShell, elevationForRange };
 /* @core-end */
 
 // ============================================================================
@@ -1817,18 +1901,148 @@ function drawTurretIndicator() {
 }
 systems.push({ update: drawTurretIndicator });
 
-// Temporary follow camera (replaced by the full camera system in Part 7) — now follows the aim
-const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
-systems.push({ update(dt) {
+// ============================================================================
+// CAMERAS — chase (default), gunner sight with zoom + stadia, orbit (menus/results) (Part 7)
+// ============================================================================
+const CAM = { CHASE_FOV: 60, SIGHT_FOV: 40, CHASE_DIST: 14.5, CHASE_UP: 3.2, ANCHOR_UP: 2.6, FOLLOW: 9 };
+const cam = { mode: 'chase', zoomHeld: false, zoomLevel: 2, fov: CAM.CHASE_FOV, shake: 0, orbitT: 0 };
+const anchor = new THREE.Vector3(), camPos = new THREE.Vector3();
+const camFwd = new THREE.Vector3(), _ray = new THREE.Vector3(), _o = new THREE.Vector3();
+const rayTargets = [];                    // { raycast(origin, dir) -> distance or -1, target } (targets register in Part 9)
+const rangefinder = { dist: -1, onTarget: null };
+const sightActive = () => cam.mode === 'gunner' || cam.zoomHeld;
+const sightMag = () => cam.zoomHeld ? cam.zoomLevel : 1;
+zoomAimScale = () => sightActive() ? 1 / sightMag() : 1;
+keyHandlers.push(code => { if (code === 'KeyC' && isPlaying()) { cam.mode = cam.mode === 'chase' ? 'gunner' : 'chase'; uiClick(); } });
+let uiClick = () => {};                   // replaced by the audio system (Part 14)
+canvasEl.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('mousedown', e => { if (e.button === 2 && isPlaying() && pointer.locked) cam.zoomHeld = true; });
+window.addEventListener('mouseup', e => { if (e.button === 2) cam.zoomHeld = false; });
+window.addEventListener('wheel', e => { if (cam.zoomHeld) { cam.zoomLevel = e.deltaY > 0 ? 2 : 4; } }, { passive: true });
+function addShake(a) { cam.shake = Math.min(1, cam.shake + a); }
+
+// Ray against terrain and registered targets: { dist, target }
+function castRay(origin, dir, maxDist = 2500) {
+  let best = raycastTerrain(world, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, maxDist), target = null;
+  for (const rt of rayTargets) { const d = rt.raycast(origin, dir); if (d > 0 && (best < 0 || d < best)) { best = d; target = rt.target; } }
+  return { dist: best, target };
+}
+const aimDirFrom = (yaw, pitch, out) => out.set(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
+const barrelDir = new THREE.Vector3(), muzzlePos = new THREE.Vector3(), _bq = new THREE.Quaternion();
+function updateBarrelWorld() {
+  tank.root.updateMatrixWorld(true);
+  tank.muzzle.getWorldPosition(muzzlePos);
+  tank.gunPivot.getWorldQuaternion(_bq);
+  barrelDir.set(0, 0, 1).applyQuaternion(_bq).normalize();
+}
+
+function updateCamera(dt, t) {
   if (window.__IR && window.__IR.freezeCamera) return;
-  const fx = Math.sin(aim.yaw), fz = Math.cos(aim.yaw);
-  const want = _v.set(ts.x - fx * 15, ts.y + 6.5, ts.z - fz * 15);
-  want.y = Math.max(want.y, heightAt(want.x, want.z) + 2);
-  const k = 1 - Math.exp(-5 * dt);
-  if (camPos.lengthSq() === 0) camPos.copy(want); else camPos.lerp(want, k);
-  camLook.set(ts.x + fx * 25, ts.y + 2, ts.z + fz * 25);
-  camera.position.copy(camPos); camera.lookAt(camLook);
-} });
+  updateBarrelWorld();
+  // smoothed follow anchor above the hull
+  _v.set(ts.x, ts.y + CAM.ANCHOR_UP, ts.z);
+  if (anchor.lengthSq() === 0) anchor.copy(_v); else anchor.lerp(_v, 1 - Math.exp(-CAM.FOLLOW * dt));
+  let fov = CAM.CHASE_FOV;
+  tank.turret.visible = true;
+  if (cam.mode === 'orbit') {
+    cam.orbitT += dt * 0.16;
+    const r = 17;
+    camPos.set(ts.x + Math.cos(cam.orbitT) * r, 0, ts.z + Math.sin(cam.orbitT) * r);
+    camPos.y = Math.max(ts.y + 6, heightAt(camPos.x, camPos.z) + 2.5);
+    camera.position.copy(camPos); camera.lookAt(ts.x, ts.y + 1.6, ts.z);
+    aimTargetValid = false;
+  } else if (sightActive()) {
+    // gunner sight: looks through the gun (actual barrel direction), barrel hidden
+    tank.turret.visible = false;
+    tank.gunPivot.getWorldPosition(_o);
+    _o.addScaledVector(barrelDir, 0.7); _o.y += 0.42;
+    camera.position.copy(_o);
+    camera.quaternion.copy(_bq);
+    camera.rotateY(Math.PI);                                         // camera looks down -z; the gun points +z
+    fov = CAM.SIGHT_FOV / sightMag();
+    // desired aim point straight along the mouse aim from the sight
+    aimDirFrom(aim.yaw, aim.pitch, _ray);
+    const hit = castRay(_o, _ray);
+    aimTarget.copy(_o).addScaledVector(_ray, hit.dist > 0 ? Math.max(hit.dist, 20) : 2500);
+    aimTargetValid = true;
+  } else {
+    // chase cam: behind and above, looking along the aim; never inside the terrain
+    aimDirFrom(aim.yaw, aim.pitch, camFwd);
+    camPos.copy(anchor).addScaledVector(camFwd, -CAM.CHASE_DIST); camPos.y += CAM.CHASE_UP;
+    let need = heightAt(camPos.x, camPos.z) + 1.6;
+    for (let k = 1; k <= 6; k++) {                                  // keep the line of sight to the tank clear
+      const f = k / 6, x = lerp(anchor.x, camPos.x, f), z = lerp(anchor.z, camPos.z, f);
+      need = Math.max(need, anchor.y + (heightAt(x, z) + 1.3 - anchor.y) / Math.max(0.2, f));
+    }
+    if (camPos.y < need) camPos.y = need;
+    camera.position.copy(camPos);
+    camera.lookAt(_v.copy(camPos).add(camFwd));
+    // the crosshair (screen centre) picks the world point the gun should aim at
+    const hit = castRay(camPos, camFwd);
+    const d = hit.dist > 0 ? hit.dist : 2500;
+    aimTarget.copy(camPos).addScaledVector(camFwd, d);
+    if (aimTarget.distanceTo(muzzlePos) < 25) aimTarget.copy(camPos).addScaledVector(camFwd, d + 25);
+    aimTargetValid = true;
+  }
+  // camera shake (firing) — small random rotation decaying quickly
+  if (cam.shake > 0.001) {
+    const s = cam.shake * cam.shake * 0.02;
+    camera.rotateX((Math.random() - 0.5) * s); camera.rotateY((Math.random() - 0.5) * s); camera.rotateZ((Math.random() - 0.5) * s * 0.5);
+    cam.shake = Math.max(0, cam.shake - dt * 2.2);
+  }
+  cam.fov = lerp(cam.fov, fov, 1 - Math.exp(-18 * dt));
+  if (Math.abs(camera.fov - cam.fov) > 0.01) { camera.fov = cam.fov; camera.updateProjectionMatrix(); }
+  // rangefinder: whatever the crosshair points at (chase: camera ray, sight: barrel line)
+  const rfO = sightActive() ? camera.position : camPos;
+  camera.getWorldDirection(_ray);
+  const rf = castRay(rfO, _ray);
+  if (rf.dist > 0) { _v.copy(rfO).addScaledVector(_ray, rf.dist); rangefinder.dist = _v.distanceTo(muzzlePos); } else rangefinder.dist = -1;
+  rangefinder.onTarget = rf.target;
+  updateSightOverlay();
+}
+systems.push({ update: updateCamera });
+
+// ----- Overlays: crosshair, gun marker, gunner scope with stadia lines, rangefinder -----
+const ui = {
+  crosshair: document.getElementById('crosshair'), gunMarker: document.getElementById('gunMarker'),
+  scope: document.getElementById('scope'), scopeSvg: document.getElementById('scopeSvg'), range: document.getElementById('rangeVal'), zoom: document.getElementById('zoomVal'),
+};
+const STADIA = [200, 400, 600, 800].map(r => ({ r, elev: elevationForRange(r, 0) }));
+let scopeKey = '';
+function updateSightOverlay() {
+  const sight = sightActive() && cam.mode !== 'orbit';
+  ui.scope.classList.toggle('hidden', !sight || !isPlaying());
+  ui.crosshair.classList.toggle('hidden', sight || cam.mode === 'orbit' || !isPlaying());
+  const onTarget = rangefinder.onTarget && rangefinder.dist > 0 && rangefinder.dist < 1000;
+  ui.crosshair.classList.toggle('on', !!onTarget);
+  ui.scope.classList.toggle('on', !!onTarget);
+  ui.range.textContent = rangefinder.dist > 0 ? Math.round(rangefinder.dist) + ' m' : '----';
+  // gun marker: where the barrel line meets the world (shows the turret catching up)
+  if (!sight && cam.mode !== 'orbit' && isPlaying()) {
+    const hit = castRay(muzzlePos, barrelDir);
+    _v.copy(muzzlePos).addScaledVector(barrelDir, hit.dist > 0 ? hit.dist : 2500).project(camera);
+    const w = window.innerWidth, h = window.innerHeight;
+    const vis = _v.z < 1 && Math.abs(_v.x) < 1.2 && Math.abs(_v.y) < 1.2;
+    ui.gunMarker.classList.toggle('hidden', !vis);
+    if (vis) ui.gunMarker.style.transform = `translate(${(_v.x * 0.5 + 0.5) * w}px, ${(-_v.y * 0.5 + 0.5) * h}px)`;
+  } else ui.gunMarker.classList.add('hidden');
+  if (!sight) return;
+  ui.zoom.textContent = sightMag() + '×';
+  // stadia lines: rebuilt only when the size or field of view changes
+  const w = window.innerWidth, h = window.innerHeight, key = w + 'x' + h + ':' + camera.fov.toFixed(2);
+  if (key === scopeKey) return;
+  scopeKey = key;
+  const pxPerRad = (h / 2) / Math.tan(camera.fov * DEG / 2);
+  let svg = `<line x1="${w / 2 - 120}" y1="${h / 2}" x2="${w / 2 - 14}" y2="${h / 2}"/><line x1="${w / 2 + 14}" y1="${h / 2}" x2="${w / 2 + 120}" y2="${h / 2}"/>` +
+    `<line x1="${w / 2}" y1="${h / 2 - 120}" x2="${w / 2}" y2="${h / 2 - 14}"/><circle cx="${w / 2}" cy="${h / 2}" r="2.2" class="dot"/>`;
+  for (const s of STADIA) {
+    const y = h / 2 + Math.tan(s.elev) * pxPerRad, half = 10 + s.r / 100 * 3;
+    svg += `<line x1="${w / 2 - half}" y1="${y}" x2="${w / 2 + half}" y2="${y}"/><text x="${w / 2 + half + 6}" y="${y + 4}">${s.r / 100}</text>`;
+  }
+  svg += `<line x1="${w / 2}" y1="${h / 2 + 14}" x2="${w / 2}" y2="${h / 2 + Math.tan(STADIA[3].elev) * pxPerRad + 18}" class="thin"/>`;
+  ui.scopeSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  ui.scopeSvg.innerHTML = svg;
+}
 
 shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
 
@@ -1858,7 +2072,7 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
-  aim, aimDelta: applyAimDelta, get turret() { return turretState; },
+  aim, aimDelta: applyAimDelta, get turret() { return turretState; }, cam, rangefinder, castRay, aimTarget,
   glInfo() {
     const gl = renderer.getContext();
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
