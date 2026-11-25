@@ -76,7 +76,7 @@
   .reload-ring .fg { stroke: var(--accent); stroke-dasharray: 113.1; stroke-dashoffset: 0; }
   .reload-ring.ready .fg { stroke: rgba(127,224,138,0.75); }
   #crosshair .reload-ring { background: none; box-shadow: none; }
-  .scope-ring { left: calc(50% - 40px); top: calc(50% - 40px); width: 80px; height: 80px; }
+  #scope svg.scope-ring { inset: auto; left: calc(50% - 40px); top: calc(50% - 40px); width: 80px; height: 80px; }
   #scoreBox { left: 14px; top: 14px; min-width: 190px; }
   #scoreBox .sb-score { font-size: 26px; } #scoreBox .sb-row { font-size: 13px; margin-top: 2px; color: var(--accent); }
   .lbl { color: var(--dim); font-size: 12px; letter-spacing: .12em; }
@@ -146,6 +146,8 @@
   @keyframes cel { 0% { opacity: 0; transform: translateX(-50%) scale(0.6); } 12% { opacity: 1; transform: translateX(-50%) scale(1.12); } 22% { transform: translateX(-50%) scale(1); } 80% { opacity: 1; } 100% { opacity: 0; } }
   .confetti { position: fixed; top: -12px; width: 9px; height: 14px; z-index: 29; pointer-events: none; animation: fall linear forwards; }
   @keyframes fall { to { transform: translateY(110vh) rotate(720deg); } }
+  #touchNote { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 16px; background: rgba(8,12,9,0.92); text-align: center; }
+  #touchNote p { margin: 0; font-size: 17px; }
   .toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 6; padding: 10px 22px; border-radius: 8px;
     background: var(--hud-strong); border: 1px solid var(--accent); color: var(--accent); font: 700 18px var(--sans); letter-spacing: .08em; pointer-events: none; }
 </style>
@@ -159,6 +161,20 @@
 <body>
 <div id="view"></div>
 <div id="loading"><div><div class="t">IRON RANGE</div><div class="s" id="loadMsg">Building the range…</div></div></div>
+<div id="touchNote" class="hidden"><div class="panel"><h2>Hi there!</h2><p>Best played with a keyboard and mouse.</p>
+  <p class="note">Iron Range uses WASD to drive and the mouse to aim, so it needs a desktop or laptop.</p>
+  <button id="touchContinue">Continue anyway</button></div></div>
+<script>
+  // Touch-only devices (no fine pointer, no hover): show a friendly note. Plain script so it works even without WebGL.
+  (function () {
+    try {
+      var touchOnly = window.matchMedia('(any-pointer: coarse)').matches && !window.matchMedia('(any-pointer: fine)').matches && !window.matchMedia('(any-hover: hover)').matches;
+      if (!touchOnly) return;
+      var n = document.getElementById('touchNote'); n.classList.remove('hidden');
+      document.getElementById('touchContinue').addEventListener('click', function () { n.classList.add('hidden'); });
+    } catch (e) {}
+  })();
+</script>
 <div id="edgeMsg" class="toast hidden">Edge of the range</div>
 <div id="toast" class="toast hidden"></div>
 <div id="tabBoard" class="hidden"><div class="panel wide"><h2>Leaderboard · <span id="tabDiff"></span></h2><div id="tabBody"></div><p class="note">Release Tab to return</p></div></div>
@@ -1992,7 +2008,7 @@ window.addEventListener('keyup', e => keys.delete(e.code));
 window.addEventListener('blur', () => keys.clear());
 const driveInput = { throttle: 0, steer: 0, boost: false, brake: false };
 function readDriveInput() {
-  if (window.__IR && window.__IR.autoDrive) return Object.assign(driveInput, window.__IR.autoDrive);
+  if (window.__IR && window.__IR.autoDrive) return Object.assign(driveInput, { throttle: 0, steer: 0, boost: false, brake: false }, window.__IR.autoDrive);
   const on = isPlaying();
   driveInput.throttle = on ? (held('forward') ? 1 : 0) - (held('back') ? 1 : 0) : 0;
   driveInput.steer = on ? (held('left') ? 1 : 0) - (held('right') ? 1 : 0) : 0;
@@ -2372,6 +2388,8 @@ function updateCamera(dt, t) {
     if (aimTarget.distanceTo(muzzlePos) < 25) aimTarget.copy(camPos).addScaledVector(camFwd, d + 25);
     aimTargetValid = true;
   }
+  // test hook: the automated aim bot supplies the world point to aim at
+  if (window.__IR && window.__IR.botAim && cam.mode !== 'orbit') { aimTarget.copy(window.__IR.botAim); aimTargetValid = true; }
   // camera shake (firing) — small random rotation decaying quickly
   if (cam.shake > 0.001) {
     const s = cam.shake * cam.shake * 0.02;
@@ -3591,6 +3609,7 @@ window.__IR = {
   audio, initAudio, audioSelfTest, sfx, board, celebrate, showBoardScreen, bearingOf,
 
   startRound, endRound, pauseGame, resumeGame, goMenu, roundEndListeners, toast,
+  CFG, heightAt, dronePosition, muzzlePos, barrelDir, updateBarrelWorld, boardRingScore,
   targets, resetTargets, solveAim, applyDifficultyToTargets, round, resetScore, scoreListeners,
   // spawn a shell from `from` (default: 70 m in front of the target, towards the pad) aimed at a target's hit-part centre
   testShot(idx, from) {
