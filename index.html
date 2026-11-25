@@ -3285,6 +3285,152 @@ document.querySelector('#scr-menu [data-act="settings"]').addEventListener('clic
 if (!board.persistent) setTimeout(() => toast('Browser storage unavailable — leaderboard kept in memory only', 4), 1500);
 
 // ============================================================================
+// AUDIO — everything synthesised with Web Audio; no files (Part 14)
+// Each one-shot sound is a function (ctx, out, t0, ...) so it can also be rendered offline for tests.
+// ============================================================================
+const AUDIO = { MASTER: 0.9, ENGINE: 0.16, RUMBLE: 0.22, BOOM: 0.45, THUD: 0.9, DING: 0.32, CLUNK: 1.1, CLICK: 0.18 };
+const noiseBuffers = new WeakMap();
+function noiseBuffer(ctx) {             // 2 s of white noise, cached per context
+  let b = noiseBuffers.get(ctx); if (b) return b;
+  b = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+  const d = b.getChannelData(0), rnd = mulberry32(99);
+  for (let i = 0; i < d.length; i++) d[i] = rnd() * 2 - 1;
+  noiseBuffers.set(ctx, b); return b;
+}
+function envGain(ctx, out, t0, peak, attack, decay) {
+  const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(peak, t0 + attack); g.gain.exponentialRampToValueAtTime(0.0001, t0 + attack + decay);
+  g.connect(out); return g;
+}
+function noiseBurst(ctx, out, t0, dur, type, freq, q, peak, attack = 0.004) {
+  const src = ctx.createBufferSource(); src.buffer = noiseBuffer(ctx); src.loop = true;
+  const f = ctx.createBiquadFilter(); f.type = type; f.frequency.setValueAtTime(freq, t0); f.Q.value = q;
+  const g = envGain(ctx, out, t0, peak, attack, dur);
+  src.connect(f); f.connect(g); src.start(t0, Math.random()); src.stop(t0 + attack + dur + 0.05);
+  return f;
+}
+function tone(ctx, out, t0, type, f0, f1, dur, peak, attack = 0.005) {
+  const o = ctx.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, t0);
+  if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+  const g = envGain(ctx, out, t0, peak, attack, dur);
+  o.connect(g); o.start(t0); o.stop(t0 + attack + dur + 0.05);
+}
+const SOUNDS = {
+  // cannon: sharp crack + low thump with a falling pitch + rumbling tail
+  boom(ctx, out, t0) {
+    const v = AUDIO.BOOM;
+    noiseBurst(ctx, out, t0, 0.12, 'highpass', 900, 0.7, 0.55 * v, 0.002);
+    const f = noiseBurst(ctx, out, t0, 1.6, 'lowpass', 1800, 0.8, 0.9 * v, 0.003); f.frequency.exponentialRampToValueAtTime(120, t0 + 1.2);
+    tone(ctx, out, t0, 'sine', 95, 32, 0.7, 1.0 * v, 0.004);
+    tone(ctx, out, t0, 'triangle', 60, 28, 0.45, 0.5 * v, 0.004);
+  },
+  // distant impact thud: low and muffled, quieter with distance
+  thud(ctx, out, t0, dist = 100, water = false) {
+    const k = AUDIO.THUD * clamp(1.4 / (1 + dist / 180), 0.12, 1);
+    const f = noiseBurst(ctx, out, t0, 0.9, 'lowpass', water ? 900 : clamp(1400 - dist, 260, 1400), 0.6, 0.8 * k, 0.006); f.frequency.exponentialRampToValueAtTime(90, t0 + 0.8);
+    tone(ctx, out, t0, 'sine', 70, 34, 0.5, 0.9 * k, 0.006);
+    if (water) noiseBurst(ctx, out, t0 + 0.05, 0.7, 'bandpass', 1500, 0.8, 0.45 * k, 0.02);
+  },
+  // target hit: bright bell-like two-tone ding
+  ding(ctx, out, t0) {
+    const v = AUDIO.DING;
+    tone(ctx, out, t0, 'sine', 1318, 1318, 0.9, 0.9 * v, 0.002);
+    tone(ctx, out, t0, 'sine', 1976, 1976, 0.55, 0.5 * v, 0.002);
+    tone(ctx, out, t0 + 0.09, 'sine', 2637, 2637, 0.6, 0.35 * v, 0.002);
+  },
+  // end of reload: breech block slamming shut
+  clunk(ctx, out, t0) {
+    const v = AUDIO.CLUNK;
+    noiseBurst(ctx, out, t0, 0.05, 'bandpass', 2400, 3, 0.6 * v, 0.001);
+    noiseBurst(ctx, out, t0 + 0.07, 0.14, 'bandpass', 700, 2.5, 0.9 * v, 0.001);
+    tone(ctx, out, t0 + 0.07, 'square', 140, 90, 0.08, 0.25 * v, 0.001);
+  },
+  click(ctx, out, t0) { tone(ctx, out, t0, 'triangle', 1700, 900, 0.045, AUDIO.CLICK, 0.001); },
+  splash(ctx, out, t0) { noiseBurst(ctx, out, t0, 0.8, 'bandpass', 1300, 0.7, 0.4, 0.02); },
+  fanfare(ctx, out, t0) { [523, 659, 784, 1047].forEach((f, i) => { tone(ctx, out, t0 + i * 0.11, 'triangle', f, f, 0.5, 0.22, 0.01); tone(ctx, out, t0 + i * 0.11, 'sine', f * 2, f * 2, 0.4, 0.06, 0.01); }); },
+};
+
+const audio = { ctx: null, master: null, sfxBus: null, engine: null, ready: false };
+function initAudio() {
+  if (audio.ctx) { if (audio.ctx.state === 'suspended') audio.ctx.resume().catch(() => {}); return; }
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  try { audio.ctx = new AC(); } catch (e) { return; }
+  const ctx = audio.ctx;
+  const comp = ctx.createDynamicsCompressor(); comp.threshold.value = -10; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.2;
+  audio.master = ctx.createGain(); audio.master.connect(comp); comp.connect(ctx.destination);
+  audio.sfxBus = ctx.createGain(); audio.sfxBus.connect(audio.master);
+  // continuous engine: two detuned saws through a low-pass, pitch follows speed
+  const eg = ctx.createGain(); eg.gain.value = 0; const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 380; lp.Q.value = 2;
+  const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), o3 = ctx.createOscillator(); o1.type = o2.type = 'sawtooth'; o3.type = 'sine';
+  o1.frequency.value = 38; o2.frequency.value = 38.7; o3.frequency.value = 19;
+  const og3 = ctx.createGain(); og3.gain.value = 0.8;
+  // a slow "chug" modulating the engine volume
+  const lfo = ctx.createOscillator(), lfoG = ctx.createGain(); lfo.frequency.value = 9; lfoG.gain.value = 0.25; lfo.connect(lfoG);
+  const chug = ctx.createGain(); chug.gain.value = 0.75; lfoG.connect(chug.gain);
+  o1.connect(lp); o2.connect(lp); o3.connect(og3); og3.connect(lp); lp.connect(chug); chug.connect(eg); eg.connect(audio.master);
+  // track rumble / clatter: band-passed noise, level follows speed
+  const rn = ctx.createBufferSource(); rn.buffer = noiseBuffer(ctx); rn.loop = true;
+  const rf = ctx.createBiquadFilter(); rf.type = 'bandpass'; rf.frequency.value = 160; rf.Q.value = 0.9;
+  const clat = ctx.createBiquadFilter(); clat.type = 'bandpass'; clat.frequency.value = 2200; clat.Q.value = 4;
+  const rg = ctx.createGain(); rg.gain.value = 0; const cg = ctx.createGain(); cg.gain.value = 0;
+  const tlfo = ctx.createOscillator(), tlfoG = ctx.createGain(); tlfo.type = 'square'; tlfo.frequency.value = 6; tlfoG.gain.value = 0.5; tlfo.connect(tlfoG);
+  const clatMod = ctx.createGain(); clatMod.gain.value = 0.5; tlfoG.connect(clatMod.gain);
+  rn.connect(rf); rf.connect(rg); rg.connect(audio.master);
+  rn.connect(clat); clat.connect(clatMod); clatMod.connect(cg); cg.connect(audio.master);
+  for (const n of [o1, o2, o3, lfo, rn, tlfo]) n.start();
+  audio.engine = { eg, lp, o1, o2, o3, lfo, rg, cg, tlfo };
+  audio.ready = true;
+  applyVolume();
+}
+['pointerdown', 'keydown'].forEach(ev => window.addEventListener(ev, initAudio, { capture: true }));
+applyVolume = function () {
+  if (!audio.ctx) return;
+  const v = settings.muted ? 0 : clamp(+settings.volume, 0, 1) * AUDIO.MASTER;
+  audio.master.gain.setTargetAtTime(v, audio.ctx.currentTime, 0.03);
+};
+function playSound(name, delay = 0, ...args) {
+  if (!audio.ready || settings.muted) return;
+  const ctx = audio.ctx;
+  try { SOUNDS[name](ctx, audio.sfxBus, ctx.currentTime + 0.01 + Math.max(0, delay), ...args); } catch (e) {}
+}
+sfx.boom = () => playSound('boom');
+sfx.thud = (delay, dist, water) => playSound('thud', delay, dist, water);
+sfx.ding = () => playSound('ding');                       // immediate: hit feedback should feel instant
+sfx.clunk = () => playSound('clunk');
+sfx.click = () => playSound('click');
+sfx.splash = delay => playSound('splash', delay);
+sfx.fanfare = () => playSound('fanfare');
+uiClick = () => playSound('click');
+// engine + rumble follow the tank every frame
+systems.push({ update() {
+  if (!audio.ready) return;
+  const E = audio.engine, t = audio.ctx.currentTime, active = game.state === 'playing';
+  const sp = Math.abs(ts.v) / CFG.TANK.BOOST_MAX, load = clamp(Math.abs(ts.accel || 0) / 4, 0, 1);
+  const rpm = 34 + sp * 46 + load * 8 + (ts.boosting ? 6 : 0);
+  E.o1.frequency.setTargetAtTime(rpm, t, 0.12); E.o2.frequency.setTargetAtTime(rpm * 1.018, t, 0.12); E.o3.frequency.setTargetAtTime(rpm / 2, t, 0.12);
+  E.lfo.frequency.setTargetAtTime(rpm / 4, t, 0.12);
+  E.lp.frequency.setTargetAtTime(300 + sp * 700 + load * 300, t, 0.15);
+  E.eg.gain.setTargetAtTime(active ? AUDIO.ENGINE * (0.55 + sp * 0.5 + load * 0.25) : (game.state === 'paused' ? 0 : AUDIO.ENGINE * 0.35), t, 0.2);
+  const moving = active ? clamp(sp * 1.6 + Math.abs(ts.yawRate || 0) * 0.4, 0, 1) : 0;
+  E.rg.gain.setTargetAtTime(AUDIO.RUMBLE * moving, t, 0.15);
+  E.cg.gain.setTargetAtTime(AUDIO.RUMBLE * 0.25 * moving, t, 0.15);
+  E.tlfo.frequency.setTargetAtTime(2 + sp * 14, t, 0.15);
+} });
+// Offline render of every sound (used by tests): peak and RMS per sound
+async function audioSelfTest() {
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext; if (!OAC) return null;
+  const out = {};
+  for (const name of Object.keys(SOUNDS)) {
+    const ctx = new OAC(1, 44100 * 2.2, 44100);
+    SOUNDS[name](ctx, ctx.destination, 0.01, 150, false);
+    const buf = await ctx.startRendering(), d = buf.getChannelData(0);
+    let peak = 0, sum = 0; for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; sum += d[i] * d[i]; }
+    out[name] = { peak: +peak.toFixed(3), rms: +Math.sqrt(sum / d.length).toFixed(4) };
+  }
+  return out;
+}
+
+// ============================================================================
 // MAIN LOOP
 // ============================================================================
 let lastT = performance.now(), simTime = 0;
@@ -3312,7 +3458,7 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
-  board, celebrate, showBoardScreen, bearingOf,
+  audio, initAudio, audioSelfTest, sfx, board, celebrate, showBoardScreen, bearingOf,
 
   startRound, endRound, pauseGame, resumeGame, goMenu, roundEndListeners, toast,
   targets, resetTargets, solveAim, applyDifficultyToTargets, round, resetScore, scoreListeners,
