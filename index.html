@@ -263,15 +263,15 @@ const CFG = {
   SEED: 7031,
   WORLD_SIZE: 2000,          // terrain is WORLD_SIZE x WORLD_SIZE metres, centred on 0,0
   GRID_N: 512,               // heightmap cells per side (3.9 m spacing); the mesh uses the same grid
-  TERRAIN_CHUNKS: 4,         // terrain split into 4x4 meshes for frustum culling
+  TERRAIN_CHUNKS: 4,         // terrain split into 4x4 meshes (frustum culling + per-chunk level of detail)
   EDGE_RADIUS: 950,          // soft boundary
   DEEP_WATER: 1.1,           // water deeper than this blocks the tank
   WATER_DEPTH_AT_CENTRE: 8,  // lake depth (water level = lake bed at centre + this)
   SUN_ELEVATION: 31,
   SUN_AZIMUTH: -38,          // 0 = south (+z), negative = towards west
   GFX: {
-    high: { pixelRatioMax: 1.25, far: 2600, fogNear: 260, fogFar: 2300, shadowVegetation: true },
-    low:  { pixelRatioMax: 1.0,  far: 1500, fogNear: 160, fogFar: 1350, shadowVegetation: false },
+    high: { pixelRatioMax: 1.25, far: 2600, fogNear: 260, fogFar: 2300, shadowVegetation: true,  shadowEvery: 1 },
+    low:  { pixelRatioMax: 1.0,  far: 1500, fogNear: 160, fogFar: 1350, shadowVegetation: false, shadowEvery: 2 },   // Low: shadow map redrawn every 2nd frame
   },
   TANK: {
     MAX_FWD: 45 / 3.6,       // top speed forward (m/s)
@@ -1114,7 +1114,11 @@ scene.add(hemi);
 
 // Shadow camera follows a focus point (the tank later), snapped to texels to stop shimmering.
 const shadowFocus = new THREE.Vector3();
+let sunFrame = 0;
 function updateSun() {
+  const every = gfx().shadowEvery || 1;
+  renderer.shadowMap.autoUpdate = false;
+  if (++sunFrame % every === 0) renderer.shadowMap.needsUpdate = true;
   const texel = (SHADOW_HALF * 2) / sun.shadow.mapSize.x;
   const fx = Math.round(shadowFocus.x / texel) * texel, fz = Math.round(shadowFocus.z / texel) * texel;
   sun.target.position.set(fx, shadowFocus.y, fz);
@@ -1284,40 +1288,68 @@ const _c = new THREE.Color();
 
 const terrainGroup = new THREE.Group();
 scene.add(terrainGroup);
+// Terrain chunks with 3 levels of detail (every 1st / 2nd / 4th grid point). Each level has a "skirt"
+// (edge strip hanging 6 m down) so cracks between neighbouring chunks at different levels stay hidden.
+const terrainChunks = [];
 (function buildTerrainMeshes() {
-  const { N, S, cell, half, H } = world, C = CFG.TERRAIN_CHUNKS, n = N / C, vs = n + 1;
+  const { N, S, cell, half, H } = world, C = CFG.TERRAIN_CHUNKS, n = N / C;
   const col = new THREE.Color();
-  for (let cz = 0; cz < C; cz++) for (let cx = 0; cx < C; cx++) {
-    const pos = new Float32Array(vs * vs * 3), nor = new Float32Array(vs * vs * 3), clr = new Float32Array(vs * vs * 3);
-    for (let b = 0; b < vs; b++) for (let a = 0; a < vs; a++) {
-      const i = cx * n + a, j = cz * n + b, k = (b * vs + a) * 3;
-      const x = -half + i * cell, z = -half + j * cell, h = H[j * S + i];
-      pos[k] = x; pos[k + 1] = h; pos[k + 2] = z;
-      const hl = H[j * S + Math.max(0, i - 1)], hr = H[j * S + Math.min(N, i + 1)];
-      const hu = H[Math.max(0, j - 1) * S + i], hd = H[Math.min(N, j + 1) * S + i];
-      let nx = hl - hr, ny = 2 * cell, nzv = hu - hd; const l = Math.hypot(nx, ny, nzv);
-      nor[k] = nx / l; nor[k + 1] = ny / l; nor[k + 2] = nzv / l;
-      terrainColour(x, z, h, ny / l, col);
-      clr[k] = col.r; clr[k + 1] = col.g; clr[k + 2] = col.b;
-    }
-    const idx = new Uint16Array(n * n * 6); let q = 0;
-    for (let b = 0; b < n; b++) for (let a = 0; a < n; a++) {
+  const hAt = (i, j) => H[clamp(j, 0, N) * S + clamp(i, 0, N)];
+  function buildLevel(cx, cz, st) {
+    const m = n / st, vs = m + 1, skirt = 4 * vs, total = vs * vs + skirt;
+    const pos = new Float32Array(total * 3), nor = new Float32Array(total * 3), clr = new Float32Array(total * 3);
+    const put = (k, i, j, drop) => {
+      const x = -half + i * cell, z = -half + j * cell, h = hAt(i, j);
+      pos[k * 3] = x; pos[k * 3 + 1] = h - drop; pos[k * 3 + 2] = z;
+      const nx = hAt(i - st, j) - hAt(i + st, j), ny = 2 * cell * st, nz = hAt(i, j - st) - hAt(i, j + st), l = Math.hypot(nx, ny, nz);
+      nor[k * 3] = nx / l; nor[k * 3 + 1] = ny / l; nor[k * 3 + 2] = nz / l;
+      terrainColour(x, z, h, ny / l, col); clr[k * 3] = col.r; clr[k * 3 + 1] = col.g; clr[k * 3 + 2] = col.b;
+    };
+    for (let b = 0; b < vs; b++) for (let a = 0; a < vs; a++) put(b * vs + a, cx * n + a * st, cz * n + b * st, 0);
+    const idx = []; 
+    for (let b = 0; b < m; b++) for (let a = 0; a < m; a++) {
       const A = b * vs + a, B = A + 1, D = A + vs, Cc = D + 1;
-      idx[q++] = A; idx[q++] = Cc; idx[q++] = B;       // matches heightAt's diagonal split
-      idx[q++] = A; idx[q++] = D; idx[q++] = Cc;
+      idx.push(A, Cc, B, A, D, Cc);                     // matches heightAt's diagonal split at full detail
+    }
+    // skirts: for each edge, a dropped copy of the edge vertices; both windings so it's visible from either side
+    const edges = [[k => k, 0], [k => m * vs + k, 1], [k => k * vs, 2], [k => k * vs + m, 3]];
+    for (const [top, e] of edges) {
+      const base = vs * vs + e * vs;
+      for (let k = 0; k < vs; k++) {
+        const t = top(k), a = t % vs, b = Math.floor(t / vs);
+        put(base + k, cx * n + a * st, cz * n + b * st, 6);
+      }
+      for (let k = 0; k < m; k++) { const t0 = top(k), t1 = top(k + 1), s0 = base + k, s1 = base + k + 1; idx.push(t0, s0, t1, t1, s0, s1, t0, t1, s0, t1, s1, s0); }
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
     g.setAttribute('color', new THREE.BufferAttribute(clr, 3));
-    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.setIndex(idx);
     g.computeBoundingSphere(); g.computeBoundingBox();
-    const m = new THREE.Mesh(g, terrainMat);
-    m.receiveShadow = true;
-    m.matrixAutoUpdate = false;
-    terrainGroup.add(m);
+    const mesh = new THREE.Mesh(g, terrainMat);
+    mesh.receiveShadow = true; mesh.matrixAutoUpdate = false; mesh.visible = st === 1;
+    terrainGroup.add(mesh);
+    return mesh;
+  }
+  const size = n * cell;
+  for (let cz = 0; cz < C; cz++) for (let cx = 0; cx < C; cx++) {
+    terrainChunks.push({ x0: -half + cx * size, z0: -half + cz * size, size, levels: [buildLevel(cx, cz, 1), buildLevel(cx, cz, 2), buildLevel(cx, cz, 4)], cur: 0 });
   }
 })();
+// Pick each chunk's level from the camera's distance to it (divided by the zoom factor in the gunner sight).
+const TERRAIN_LOD = { high: [160, 650], low: [110, 420] };
+const _tanChase = Math.tan(30 * DEG);
+function updateTerrainLOD() {
+  const th = TERRAIN_LOD[settings.graphics] || TERRAIN_LOD.high, zoom = _tanChase / Math.tan(camera.fov * DEG / 2);
+  const px = camera.position.x, pz = camera.position.z;
+  for (const c of terrainChunks) {
+    const dx = Math.max(c.x0 - px, 0, px - (c.x0 + c.size)), dz = Math.max(c.z0 - pz, 0, pz - (c.z0 + c.size));
+    const d = Math.hypot(dx, dz) / Math.max(1, zoom);
+    const lv = d < th[0] ? 0 : d < th[1] ? 1 : 2;
+    if (lv !== c.cur) { c.levels[c.cur].visible = false; c.levels[lv].visible = true; c.cur = lv; }
+  }
+}
 
 // ----- Water: reflective (sky environment) with two scrolling normal layers -----
 const waterNormalTex = (() => {
@@ -1476,7 +1508,7 @@ systems.push({ update() { rebinTrees(false); } });
 gfxHooks.push(g => { for (const L of treeLOD) L.near.castShadow = g.shadowVegetation; });
 
 // ----- Grass tufts: instanced around the camera in world-fixed chunks, shrinking out with distance -----
-const GRASS_PRESETS = { high: { spacing: 0.8, radius: 72, max: 40000 }, low: { spacing: 1.35, radius: 40, max: 40000 } };
+const GRASS_PRESETS = { high: { spacing: 0.95, radius: 64, max: 40000 }, low: { spacing: 1.35, radius: 40, max: 40000 } };
 const GRASS_CHUNK = 16;
 const grassGeo = (() => {
   const pos = [], col = [], nor = [];
@@ -1541,14 +1573,14 @@ function grassChunk(ci, cj) {
   return c;
 }
 function updateGrass(force) {
-  if (!force && camera.position.distanceToSquared(grassCentre) < 3 * 3) return;
+  if (!force && camera.position.distanceToSquared(grassCentre) < 8 * 8) return;     // rebuild every 8 m (the ring below has 8 m of slack)
   grassCentre.copy(camera.position);
   const R = grassPreset.radius, cx = camera.position.x, cz = camera.position.z;
-  const i0 = Math.floor((cx - R) / GRASS_CHUNK), i1 = Math.floor((cx + R) / GRASS_CHUNK);
-  const j0 = Math.floor((cz - R) / GRASS_CHUNK), j1 = Math.floor((cz + R) / GRASS_CHUNK);
+  const i0 = Math.floor((cx - R - 8) / GRASS_CHUNK), i1 = Math.floor((cx + R + 8) / GRASS_CHUNK);
+  const j0 = Math.floor((cz - R - 8) / GRASS_CHUNK), j1 = Math.floor((cz + R + 8) / GRASS_CHUNK);
   const M = grassMesh.instanceMatrix.array, C = grassMesh.instanceColor.array;
   let n = 0;
-  const reach = R + GRASS_CHUNK * 0.71;
+  const reach = R + GRASS_CHUNK * 0.71 + 8;
   for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
     const mx = (i + 0.5) * GRASS_CHUNK - cx, mz = (j + 0.5) * GRASS_CHUNK - cz;
     if (mx * mx + mz * mz > reach * reach) continue;
@@ -1732,6 +1764,33 @@ function makeTreadTexture() {
     }
   }), { srgb: true });
 }
+// Merge a group's direct child meshes that share a material into one mesh each (fewer draw calls).
+// Meshes in `keep`, instanced meshes and meshes with children are left alone.
+function mergeStaticChildren(group, keep = new Set()) {
+  const buckets = new Map();
+  for (const m of group.children.slice()) {
+    if (!m.isMesh || m.isInstancedMesh || m.children.length || keep.has(m) || Array.isArray(m.material)) continue;
+    const key = m.material.uuid + (m.castShadow ? 's' : '');
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(m);
+  }
+  for (const list of buckets.values()) {
+    if (list.length < 2) continue;
+    const geos = list.map(m => {
+      m.updateMatrix();
+      const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      g.applyMatrix4(m.matrix);
+      if (!g.attributes.uv) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
+      for (const k of Object.keys(g.attributes)) if (!['position', 'normal', 'uv', 'color'].includes(k)) g.deleteAttribute(k);
+      return g;
+    });
+    if (geos.some(g => g.attributes.color) && !geos.every(g => g.attributes.color)) continue;
+    const merged = new THREE.Mesh(mergeGeometries(geos, false), list[0].material);
+    merged.castShadow = list[0].castShadow; merged.receiveShadow = true;
+    for (const m of list) group.remove(m);
+    group.add(merged);
+  }
+}
 function createTankModel() {
   const D = TANK_DIM;
   const weather = makeWeatheringTexture();
@@ -1897,6 +1956,8 @@ function createTankModel() {
   const muzzle = new THREE.Object3D(); muzzle.position.set(0, 0, 0.2 + L + 0.36); barrel.add(muzzle);
 
   root.traverse(o => { if (o.isMesh) o.castShadow = o.castShadow !== false && o.material !== lens && o.material !== numMat; });
+  const keep = new Set([hatch, ...lights]);
+  for (const grp of [hull, turret, gunPivot, barrel]) mergeStaticChildren(grp, keep);
   return { root, hull, turret, gunPivot, barrel, muzzle, hatch, sides, setWheelSpin, exhausts, lights };
 }
 
@@ -1963,8 +2024,11 @@ function createParticles(max, blending) {
       varying float vAlpha; varying vec3 vColor;
       #include <fog_pars_vertex>
       void main() { vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-        gl_PointSize = aSize * uScale / max(0.1, -mvPosition.z); gl_Position = projectionMatrix * mvPosition;
-        vAlpha = aAlpha; vColor = aColor;
+        float d = -mvPosition.z;
+        vAlpha = aAlpha * smoothstep(1.5, 6.0, d);                 // fade out right in front of the camera
+        gl_PointSize = vAlpha < 0.004 ? 0.0 : min(aSize * uScale / max(0.1, d), 260.0);   // cap = less overdraw
+        gl_Position = projectionMatrix * mvPosition;
+        vColor = aColor;
         #include <fog_vertex>
       }`,
     fragmentShader: `uniform sampler2D uTex; varying float vAlpha; varying vec3 vColor;
@@ -2208,7 +2272,10 @@ systems.push({ update: updateAiming });
 
 // Turret indicator: hull outline with the turret/gun direction (bottom-left; refined in Part 13)
 const turretInd = document.getElementById('turretInd'), tctx = turretInd.getContext('2d');
+let turretIndLast = 1e9;
 function drawTurretIndicator() {
+  if (Math.abs(turretState.yaw - turretIndLast) < 0.004) return;      // redraw only when the turret moved
+  turretIndLast = turretState.yaw;
   const w = turretInd.width, h = turretInd.height, c = tctx;
   c.clearRect(0, 0, w, h);
   c.save(); c.translate(w / 2, h / 2);
@@ -2618,7 +2685,7 @@ function registerTarget(tg) {
 
 // ----- textures -----
 function drawBoard(ctx, w, h, rings, outer) {
-  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#cfc6b2'; ctx.fillRect(0, 0, w, h);                // corner texels = board edge colour
   const c = w / 2, k = c / outer;
   ctx.fillStyle = '#efe7d4'; ctx.beginPath(); ctx.arc(c, c, c, 0, 7); ctx.fill();
   ctx.fillStyle = '#26282a'; ctx.beginPath(); ctx.arc(c, c, rings[1] * k, 0, 7); ctx.fill();
@@ -2664,6 +2731,29 @@ const barrelTex = canvasTexture(textCanvas(128, 64, (ctx, w, h) => {
   for (let k = 0; k < 40; k++) { ctx.fillStyle = `rgba(70,40,25,${Math.random() * 0.25})`; ctx.fillRect(Math.random() * w, Math.random() * h, 3 + Math.random() * 10, 2 + Math.random() * 5); }
 }), { srgb: true });
 
+// Draw-call savers: put one geometry group ("front") last so a mesh needs only 2 materials / 2 draws,
+// and merge static parts that share a material into a single mesh.
+function frontLast(geo, frontGroup) {
+  const idx = geo.index.array, gs = geo.groups, rest = [], front = [];
+  gs.forEach((g, gi) => { const dst = gi === frontGroup ? front : rest; for (let k = g.start; k < g.start + g.count; k++) dst.push(idx[k]); });
+  geo.setIndex(rest.concat(front)); geo.clearGroups(); geo.addGroup(0, rest.length, 0); geo.addGroup(rest.length, front.length, 1);
+  return geo;
+}
+// Point every face except `frontGroup` at one texel (u, v) of the front texture, so the whole object is 1 material / 1 draw.
+function singleMaterial(geo, frontGroup, u, v) {
+  const idx = geo.index.array, uv = geo.attributes.uv;
+  geo.groups.forEach((g, gi) => { if (gi !== frontGroup) for (let k = g.start; k < g.start + g.count; k++) uv.setXY(idx[k], u, v); });
+  geo.clearGroups(); return geo;
+}
+function mergedMesh(geos, mat, cast = true) {
+  const m = new THREE.Mesh(mergeGeometries(geos, false), mat);
+  m.castShadow = cast; m.receiveShadow = true; return m;
+}
+const boardFaceMat = {};
+const popFrontMat = new THREE.MeshStandardMaterial({ map: popTex, roughness: 0.8 }), popSideMat = new THREE.MeshStandardMaterial({ color: 0x3f5a3a });
+const movFrontMat = new THREE.MeshStandardMaterial({ map: movTex, roughness: 0.8 }), movSideMat = new THREE.MeshStandardMaterial({ color: 0xd9b22c });
+const stopMat = new THREE.MeshStandardMaterial({ color: 0xd9a531 }), cartMat = new THREE.MeshStandardMaterial({ color: 0x3a3f3c, metalness: 0.4, roughness: 0.6 });
+
 // fall/raise animation for hinged boards: hinge.rotation.x goes 0 (up) -> -PI/2 (flat, fell backwards)
 function animateHinge(tg, dt) {
   const target = tg.down ? -Math.PI / 2 + 0.06 : 0;
@@ -2675,11 +2765,12 @@ function makeBoardTarget(site) {
   const T = TG[site.type], big = site.type === 'bigBoard';
   const g = new THREE.Group(); g.position.set(site.x, site.groundY, site.z); g.rotation.y = site.yaw; scene.add(g);
   const legX = big ? 1.9 : 1.15, legH = T.centreY + T.radius * 0.35;
-  for (const s of [-1, 1]) { const leg = new THREE.Mesh(new THREE.BoxGeometry(0.14, legH, 0.14).translate(0, legH / 2, -0.25), woodMat); leg.position.x = s * legX; leg.castShadow = true; g.add(leg); }
-  const bar = new THREE.Mesh(new THREE.BoxGeometry(legX * 2 + 0.3, 0.12, 0.12).translate(0, T.centreY - T.radius + 0.05, -0.25), woodMat); g.add(bar);
+  g.add(mergedMesh([...[-1, 1].map(sx => new THREE.BoxGeometry(0.14, legH, 0.14).translate(sx * legX, legH / 2, -0.25)),
+    new THREE.BoxGeometry(legX * 2 + 0.3, 0.12, 0.12).translate(0, T.centreY - T.radius + 0.05, -0.25)], woodMat));
   const hinge = new THREE.Group(); hinge.position.set(0, T.centreY - T.radius, -0.12); g.add(hinge);
   const face = new THREE.Group(); face.position.set(0, T.radius, 0); hinge.add(face);
-  const disc = new THREE.Mesh(new THREE.CylinderGeometry(T.radius, T.radius, 0.09, 40).rotateX(Math.PI / 2), [boardEdgeMat, new THREE.MeshStandardMaterial({ map: boardTex[site.type].tex, roughness: 0.8 }), boardEdgeMat]);
+  const faceMat = boardFaceMat[site.type] || (boardFaceMat[site.type] = new THREE.MeshStandardMaterial({ map: boardTex[site.type].tex, roughness: 0.8 }));
+  const disc = new THREE.Mesh(singleMaterial(new THREE.CylinderGeometry(T.radius, T.radius, 0.09, 40).rotateX(Math.PI / 2), 1, 0.01, 0.99), faceMat);
   disc.castShadow = true; disc.receiveShadow = true; face.add(disc);
   const tg = { site, type: site.type, zone: site.zone, group: g, hinge, down: false, timer: 0,
     parts: [{ obj: face, shape: 'disc', r: T.radius }],
@@ -2698,7 +2789,7 @@ function makePopupTarget(site) {
   const base = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.3, 0.7).translate(0, 0.15, 0), metalMat); base.castShadow = true; g.add(base);
   const hinge = new THREE.Group(); hinge.position.set(0, 0.3, 0); g.add(hinge);
   const face = new THREE.Group(); face.position.set(0, 1.05, 0.05); hinge.add(face);
-  const panel = new THREE.Mesh(new THREE.BoxGeometry(1.6, 2.0, 0.06), [0, 1, 2, 3, 4, 5].map(i => i === 4 ? new THREE.MeshStandardMaterial({ map: popTex, roughness: 0.8 }) : new THREE.MeshStandardMaterial({ color: 0x3f5a3a })));
+  const panel = new THREE.Mesh(singleMaterial(new THREE.BoxGeometry(1.6, 2.0, 0.06), 4, 0.008, 0.993), popFrontMat);
   panel.castShadow = true; face.add(panel);
   hinge.rotation.x = -Math.PI / 2 + 0.06;
   const tg = { site, type: 'popup', zone: site.zone, group: g, hinge, down: true, up: 0, timer: 0,
@@ -2779,14 +2870,15 @@ function makeBarrelTarget(site, idx) {
 function makeMovingTarget(site) {
   const g = new THREE.Group(); g.position.set(site.x, site.groundY, site.z); g.rotation.y = site.yaw; scene.add(g);
   const L = site.railLen;
-  for (const s of [-0.45, 0.45]) { const r = new THREE.Mesh(new THREE.BoxGeometry(L + 1, 0.1, 0.1).translate(0, 0.18, s), metalMat); r.castShadow = true; g.add(r); }
-  for (let k = -L / 2; k <= L / 2; k += 2) { const sl = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.12, 1.3).translate(k, 0.06, 0), woodMat); g.add(sl); }
-  for (const s of [-1, 1]) { const stop = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.8, 1.3).translate(s * (L / 2 + 0.6), 0.4, 0), new THREE.MeshStandardMaterial({ color: 0xd9a531 })); stop.castShadow = true; g.add(stop); }
+  g.add(mergedMesh([-0.45, 0.45].map(sz => new THREE.BoxGeometry(L + 1, 0.1, 0.1).translate(0, 0.18, sz)), metalMat));
+  const sleepers = []; for (let k = -L / 2; k <= L / 2; k += 2) sleepers.push(new THREE.BoxGeometry(0.25, 0.12, 1.3).translate(k, 0.06, 0));
+  g.add(mergedMesh(sleepers, woodMat, false));
+  g.add(mergedMesh([-1, 1].map(sx => new THREE.BoxGeometry(0.4, 0.8, 1.3).translate(sx * (L / 2 + 0.6), 0.4, 0)), stopMat));
   const cart = new THREE.Group(); g.add(cart);
-  const body = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.4, 1.1).translate(0, 0.45, 0), new THREE.MeshStandardMaterial({ color: 0x3a3f3c, metalness: 0.4, roughness: 0.6 })); body.castShadow = true; cart.add(body);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.4, 1.1).translate(0, 0.45, 0), cartMat); body.castShadow = true; cart.add(body);
   const hinge = new THREE.Group(); hinge.position.set(0, 0.65, 0); cart.add(hinge);
   const face = new THREE.Group(); face.position.set(0, 0.95, 0.05); hinge.add(face);
-  const panel = new THREE.Mesh(new THREE.BoxGeometry(2.0, 1.7, 0.06), [0, 1, 2, 3, 4, 5].map(i => i === 4 ? new THREE.MeshStandardMaterial({ map: movTex, roughness: 0.8 }) : new THREE.MeshStandardMaterial({ color: 0xd9b22c })));
+  const panel = new THREE.Mesh(singleMaterial(new THREE.BoxGeometry(2.0, 1.7, 0.06), 4, 0.004, 0.995), movFrontMat);
   panel.castShadow = true; face.add(panel);
   const tg = { site, type: 'moving', zone: site.zone, group: g, hinge, cart, down: false, timer: 0, s: Math.random() * 10, dir: 1,
     parts: [{ obj: face, shape: 'rect', w: 2.0, h: 1.7 }],
@@ -2811,20 +2903,26 @@ function makeMovingTarget(site) {
 
 // Drone dummies: quad frame, spinning rotors, blinking lights; a hit sends them tumbling down.
 const ledRed = new THREE.MeshBasicMaterial({ color: 0xff3020, toneMapped: false }), ledGreen = new THREE.MeshBasicMaterial({ color: 0x40ff60, toneMapped: false }), ledOff = new THREE.MeshBasicMaterial({ color: 0x222222 });
+const droneMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5 }), ledMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+function vcolour(geo, hex) {
+  const c = new THREE.Color(hex), n = geo.attributes.position.count, a = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) c.toArray(a, i * 3);
+  geo.setAttribute('color', new THREE.BufferAttribute(a, 3)); return geo;
+}
 const rotorMat = new THREE.MeshBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.35, depthWrite: false, side: THREE.DoubleSide });
 function makeDroneTarget(site) {
   const g = new THREE.Group(); scene.add(g);
-  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.5 }), accent = new THREE.MeshStandardMaterial({ color: 0xe2502c, roughness: 0.5 });
-  const body = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.25, 0.9), bodyMat); body.castShadow = true; g.add(body);
-  g.add(new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.08, 0.5).translate(0, 0.16, 0), accent));
-  const rotors = [];
-  for (const [x, z] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
-    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 1.0).rotateY(Math.atan2(x, z)).translate(x * 0.35, 0, z * 0.35), bodyMat); g.add(arm);
-    const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.14, 10).translate(x * 0.7, 0.05, z * 0.7), accent); g.add(motor);
-    const rotor = new THREE.Mesh(new THREE.CircleGeometry(0.42, 18).rotateX(-Math.PI / 2), rotorMat); rotor.position.set(x * 0.7, 0.13, z * 0.7); g.add(rotor); rotors.push(rotor);
-  }
-  const leds = [new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 6), ledRed), new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 6), ledGreen)];
-  leds[0].position.set(-0.3, -0.12, 0.45); leds[1].position.set(0.3, -0.12, 0.45); g.add(...leds);
+  // one mesh per material: white frame (body + arms), orange (top + motors), rotor discs (spinning blur)
+  const corners = [[1, 1], [-1, 1], [1, -1], [-1, -1]];
+  const white = [new THREE.BoxGeometry(0.7, 0.25, 0.9), ...corners.map(([x, z]) => new THREE.BoxGeometry(0.08, 0.06, 1.0).rotateY(Math.atan2(x, z)).translate(x * 0.35, 0, z * 0.35))];
+  const orange = [new THREE.BoxGeometry(0.4, 0.08, 0.5).translate(0, 0.16, 0), ...corners.map(([x, z]) => new THREE.CylinderGeometry(0.08, 0.08, 0.14, 10).translate(x * 0.7, 0.05, z * 0.7))];
+  const body = mergedMesh([...white.map(q => vcolour(q, 0xe8e4da)), ...orange.map(q => vcolour(q, 0xe2502c))], droneMat);
+  g.add(body);
+  const rotorDisc = mergedMesh(corners.map(([x, z]) => new THREE.CircleGeometry(0.42, 18).rotateX(-Math.PI / 2).translate(x * 0.7, 0.13, z * 0.7)), rotorMat, false);
+  g.add(rotorDisc);
+
+  const leds = new THREE.Mesh(mergeGeometries([vcolour(new THREE.SphereGeometry(0.07, 8, 6).translate(-0.3, -0.12, 0.45), 0xff3020), vcolour(new THREE.SphereGeometry(0.07, 8, 6).translate(0.3, -0.12, 0.45), 0x40ff60)]), ledMat);
+  g.add(leds);
   const hitObj = new THREE.Object3D(); g.add(hitObj);
   const tg = { site, type: 'drone', zone: site.zone, group: g, state: 'fly', timer: 0, t0: 0, vel: new THREE.Vector3(), spin: 0,
     parts: [{ obj: hitObj, shape: 'sphere', r: TG.DRONE_HIT_RADIUS }],
@@ -2832,9 +2930,7 @@ function makeDroneTarget(site) {
     score() { return { base: TG.drone, label: 'Drone' }; },
     hit(h, sh) { this.state = 'fall'; this.timer = TG.RESET_TIME; this.vel.set(sh.vx * 0.01, 2, sh.vz * 0.01); this.spin = 6 + Math.random() * 6; },
     update(dt, t) {
-      for (const r of rotors) r.rotation.y += dt * (this.state === 'fly' ? 40 : 5);
-      const blink = Math.floor(t * 2.5 + site.phase) % 2 === 0;
-      leds[0].material = blink ? ledRed : ledOff; leds[1].material = !blink ? ledGreen : ledOff;
+      leds.visible = Math.floor(t * 2.5 + site.phase) % 2 === 0;          // navigation lights blink
       if (this.state === 'fly') {
         this.t0 += dt;
         const p = dronePosition(site, this.t0, settings.difficulty === 'hard' ? TG.DRONE_SPEED_HARD : TG.DRONE_SPEED, _dp);
@@ -2862,6 +2958,26 @@ for (const site of world.sites) {
   else if (site.type === 'drone') makeDroneTarget(site);
 }
 barrelMesh.instanceMatrix.needsUpdate = true;
+// Static target furniture (legs, bases, rails, sleepers, stops, pallets) never moves: merge it across all
+// targets into one world mesh per material.
+(function mergeTargetStands() {
+  const buckets = new Map();
+  for (const tg of targets) {
+    if (tg.type === 'drone') continue;
+    tg.group.updateMatrixWorld(true);
+    for (const m of tg.group.children.slice()) {
+      if (!m.isMesh || m.isInstancedMesh || m.children.length || Array.isArray(m.material)) continue;
+      const g = (m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone()).applyMatrix4(m.matrixWorld);
+      const key = m.material.uuid + (m.castShadow ? 's' : '');
+      if (!buckets.has(key)) buckets.set(key, { mat: m.material, cast: m.castShadow, geos: [] });
+      buckets.get(key).geos.push(g); tg.group.remove(m);
+    }
+  }
+  for (const b of buckets.values()) {
+    const mesh = new THREE.Mesh(mergeGeometries(b.geos, false), b.mat);
+    mesh.castShadow = b.cast; mesh.receiveShadow = true; mesh.matrixAutoUpdate = false; scene.add(mesh);
+  }
+})();
 function updateTargets(dt, t) {
   updatePopDirector(dt);
   const frozen = window.__IR && window.__IR.freezeTargets;
@@ -2905,7 +3021,7 @@ function showFloater(text, p) {
     if (age > 2.2 || !el.isConnected) { el.remove(); return; }
     _a.copy(pos).project(camera);
     const w = window.innerWidth, h = window.innerHeight;
-    const x = clamp((_a.x * 0.5 + 0.5) * w, 120, w - 120), y = clamp((-_a.y * 0.5 + 0.5) * h, 80, h - 80) - age * 40 - 30;
+    const x = clamp((_a.x * 0.5 + 0.5) * w, 160, w - 160), y = clamp((-_a.y * 0.5 + 0.5) * h - age * 40 - 30, 90, h - 80);
     el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
     el.style.opacity = String(age < 1.6 ? 1 : 1 - (age - 1.6) / 0.6);
     requestAnimationFrame(tick);
@@ -2941,21 +3057,29 @@ shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
 const bearingOf = yaw => ((180 - yaw / DEG) % 360 + 360) % 360;
 const compassEl = document.getElementById('compass'), cctx = compassEl.getContext('2d');
 const COMPASS_LABELS = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' };
-function drawCompass() {
-  const w = compassEl.width, h = compassEl.height, c = cctx, span = 120, pxPerDeg = w / span;
-  const hull = bearingOf(ts.yaw), tur = bearingOf(ts.yaw + turretState.yaw);
-  c.clearRect(0, 0, w, h);
-  c.font = '700 13px ui-monospace, Consolas, monospace'; c.textAlign = 'center'; c.textBaseline = 'middle';
-  const start = Math.floor((hull - span / 2) / 5) * 5;
-  for (let d = start; d <= hull + span / 2; d += 5) {
-    const x = w / 2 + wrapAngle((d - hull) * DEG) / DEG * pxPerDeg, b = ((d % 360) + 360) % 360;
-    const edge = 1 - Math.abs(x - w / 2) / (w / 2);
-    c.globalAlpha = clamp(edge * 2.2, 0, 1);
-    if (COMPASS_LABELS[b] !== undefined) { c.fillStyle = b === 0 ? '#ff8a6a' : '#e9f1df'; c.fillText(COMPASS_LABELS[b], x, 14); c.fillRect(x - 1, 26, 2, 12); }
-    else if (b % 15 === 0) { c.fillStyle = 'rgba(233,241,223,0.7)'; c.font = '10px ui-monospace, Consolas, monospace'; c.fillText(String(b), x, 15); c.font = '700 13px ui-monospace, Consolas, monospace'; c.fillRect(x - 0.5, 29, 1, 9); }
+// The tape (ticks + labels for -60°..420°) is drawn once; each redraw only copies a slice of it.
+const COMPASS_SPAN = 120, COMPASS_PX = compassEl.width / COMPASS_SPAN;
+const compassTape = (() => {
+  const cv = document.createElement('canvas'); cv.width = Math.ceil((360 + COMPASS_SPAN) * COMPASS_PX); cv.height = compassEl.height;
+  const c = cv.getContext('2d'); c.textAlign = 'center'; c.textBaseline = 'middle';
+  for (let d = -COMPASS_SPAN / 2; d <= 360 + COMPASS_SPAN / 2; d += 5) {
+    const x = (d + COMPASS_SPAN / 2) * COMPASS_PX, b = ((d % 360) + 360) % 360;
+    if (COMPASS_LABELS[b] !== undefined) { c.font = '700 13px ui-monospace, Consolas, monospace'; c.fillStyle = b === 0 ? '#ff8a6a' : '#e9f1df'; c.fillText(COMPASS_LABELS[b], x, 14); c.fillRect(x - 1, 26, 2, 12); }
+    else if (b % 15 === 0) { c.font = '10px ui-monospace, Consolas, monospace'; c.fillStyle = 'rgba(233,241,223,0.7)'; c.fillText(String(b), x, 15); c.fillRect(x - 0.5, 29, 1, 9); }
     else { c.fillStyle = 'rgba(233,241,223,0.45)'; c.fillRect(x - 0.5, 33, 1, 5); }
   }
-  c.globalAlpha = 1;
+  return cv;
+})();
+const compassFade = (() => { const g = cctx.createLinearGradient(0, 0, compassEl.width, 0); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.25, '#000'); g.addColorStop(0.75, '#000'); g.addColorStop(1, 'rgba(0,0,0,0)'); return g; })();
+let compassLast = '';
+function drawCompass() {
+  const w = compassEl.width, h = compassEl.height, c = cctx, span = COMPASS_SPAN, pxPerDeg = COMPASS_PX;
+  const hull = bearingOf(ts.yaw), tur = bearingOf(ts.yaw + turretState.yaw);
+  const key = (hull * 5 | 0) + ',' + (tur * 2 | 0);                  // redraw only when something visibly changed
+  if (key === compassLast) return; compassLast = key;
+  c.clearRect(0, 0, w, h);
+  c.drawImage(compassTape, hull * pxPerDeg, 0, w, h, 0, 0, w, h);    // slice centred on the hull bearing
+  c.globalCompositeOperation = 'destination-in'; c.fillStyle = compassFade; c.fillRect(0, 0, w, h); c.globalCompositeOperation = 'source-over';
   // turret marker (orange triangle), clamped to the strip edge if it's out of view
   let off = wrapAngle((tur - hull) * DEG) / DEG; const outside = Math.abs(off) > span / 2 - 3; off = clamp(off, -span / 2 + 3, span / 2 - 3);
   const tx = w / 2 + off * pxPerDeg;
@@ -2964,7 +3088,8 @@ function drawCompass() {
   // hull heading: centre line + numeric readout
   c.fillStyle = '#e9f1df'; c.fillRect(w / 2 - 1, 0, 2, 6);
   c.fillStyle = 'rgba(10,14,11,0.85)'; c.fillRect(w / 2 - 20, h - 13, 40, 13);
-  c.fillStyle = '#e9f1df'; c.font = '700 11px ui-monospace, Consolas, monospace'; c.fillText(String(Math.round(hull) % 360).padStart(3, '0'), w / 2, h - 6);
+  c.fillStyle = '#e9f1df'; c.font = '700 11px ui-monospace, Consolas, monospace'; c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.fillText(String(Math.round(hull) % 360).padStart(3, '0'), w / 2, h - 6);
 }
 
 // Mini-map: the terrain is rendered once from the heightmap (colour + hill shading + water) into an offscreen canvas.
@@ -2999,7 +3124,7 @@ const ZONE_COL = { close: '#f5e6b8', mid: '#f2b33d', far: '#ff6b4a', sky: '#7fd3
 const MAP_VIEW = 1300;               // metres shown across the mini-map (north-up, centred on the tank)
 let mapTimer = 0;
 function drawMinimap(dt) {
-  mapTimer -= dt; if (mapTimer > 0) return; mapTimer = 1 / 20;
+  mapTimer -= dt; if (mapTimer > 0) return; mapTimer = 1 / 12;
   const W = mapEl.width, c = mctx, k = W / MAP_VIEW;                 // px per metre
   const toX = x => W / 2 + (x - ts.x) * k, toY = z => W / 2 + (z - ts.z) * k;
   c.save();
@@ -3434,16 +3559,21 @@ async function audioSelfTest() {
 // MAIN LOOP
 // ============================================================================
 let lastT = performance.now(), simTime = 0;
-const frameStats = { frames: 0, acc: 0, worst: 0 };
+const frameStats = { frames: 0, acc: 0, worst: 0, jsMs: 0, renderMs: 0, perSystem: null, perSystemMax: [] };   // perSystem: set to [] to profile each system
 function frame(now) {
   requestAnimationFrame(frame);
   const dt = Math.min(0.05, Math.max(0, (now - lastT) / 1000));
   lastT = now; if (game.state !== 'paused') simTime += dt;
   frameStats.frames++; frameStats.acc += dt; frameStats.worst = Math.max(frameStats.worst, dt);
   const sdt = game.state === 'paused' ? 0 : dt;
-  for (const s of systems) s.update(sdt, simTime);
+  const t0 = performance.now();
+  if (frameStats.perSystem) for (let i = 0; i < systems.length; i++) { const a = performance.now(); systems[i].update(sdt, simTime); const d = performance.now() - a; frameStats.perSystem[i] = (frameStats.perSystem[i] || 0) + d; frameStats.perSystemMax[i] = Math.max(frameStats.perSystemMax[i] || 0, d); }
+  else for (const s of systems) s.update(sdt, simTime);
   updateSun();
+  updateTerrainLOD();
+  const t1 = performance.now();
   renderer.render(scene, camera);
+  frameStats.jsMs += t1 - t0; frameStats.renderMs += performance.now() - t1;
 }
 
 applyGraphics();
@@ -3456,7 +3586,7 @@ goMenu();
 // ============================================================================
 window.__IR = {
   ready: true,
-  THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
+  THREE, scene, camera, renderer, settings, applyGraphics, frameStats, systems, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
   audio, initAudio, audioSelfTest, sfx, board, celebrate, showBoardScreen, bearingOf,
 

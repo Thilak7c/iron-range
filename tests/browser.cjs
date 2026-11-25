@@ -38,9 +38,12 @@ const server = http.createServer((req, res) => {
   const flags = ['--no-sandbox', '--autoplay-policy=no-user-gesture-required', `--window-size=${W},${H}`, '--ignore-gpu-blocklist'];
   if (GPU === 'swiftshader') flags.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
   else flags.push('--use-angle=' + GPU, '--enable-gpu');
+  if (args.includes('--uncapped')) flags.push('--disable-gpu-vsync', '--disable-frame-rate-limit');   // measure real frame cost, not the 60 Hz cap
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', args: flags, protocolTimeout: 900000 });
   const page = await browser.newPage();
   await page.setViewport({ width: W, height: H });
+  // --noaa: force antialias off in every WebGL context (performance experiments only)
+  if (args.includes('--noaa')) await page.evaluateOnNewDocument(() => { const g = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (t, o) { if (/webgl/.test(t)) o = Object.assign({}, o, { antialias: false }); return g.call(this, t, o); }; });
   const errors = [], logs = [];
   page.on('console', m => { const t = m.type(); const s = m.text(); if (t === 'error') errors.push(s); else if (t === 'warning') logs.push('warn: ' + s); else logs.push(s); });
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
