@@ -205,6 +205,43 @@ if (section('ballistics')) {
   check('Hard wind drifts the shell a little (0.3–3 m at 800 m)', Math.abs(drift.x - still.x) > 0.3 && Math.abs(drift.x - still.x) < 3, (drift.x - still.x).toFixed(2) + ' m');
 }
 
+// ---------------------------------------------------------------------------
+// Targets: none inside terrain or rocks, drones fly 30–80 m up, ring scoring
+// ---------------------------------------------------------------------------
+if (section('targets')) {
+  const TT = CFG.TARGETS, sites = world.sites;
+  const counts = {}; sites.forEach(s => counts[s.type] = (counts[s.type] || 0) + 1);
+  check('all 6 target types are placed', ['bigBoard', 'smallBoard', 'popup', 'barrels', 'moving', 'drone'].every(t => counts[t] > 0), counts);
+  let buried = [], inRock = [];
+  const rocks = world.colliders.list.filter(c => c.kind === 'rock' || c.kind === 'tree');
+  for (const s of sites) {
+    if (s.type === 'drone') continue;
+    // the board/stand footprint must sit on the ground (no part below the terrain)
+    const foot = s.type === 'bigBoard' ? 2.2 : s.type === 'moving' ? 2 : 1.5;
+    const bottom = s.type === 'bigBoard' ? TT.bigBoard.centreY - TT.bigBoard.radius : s.type === 'smallBoard' ? TT.smallBoard.centreY - TT.smallBoard.radius : 0.4;
+    const rx = Math.cos(s.yaw), rz = -Math.sin(s.yaw);
+    for (const k of [-foot, 0, foot]) { const h = world.heightAt(s.x + rx * k, s.z + rz * k); if (h > s.groundY + bottom - 0.1) buried.push(s.id + ':' + s.type); }
+    for (const c of rocks) if (Math.hypot(c.x - s.x, c.z - s.z) < c.r + foot + 2) inRock.push(s.id + ':' + s.type);
+    if (s.type === 'moving') {
+      const px = Math.cos(s.bearing * core.DEG), pz = Math.sin(s.bearing * core.DEG);
+      for (let k = -s.railLen / 2; k <= s.railLen / 2; k += 2) { const h = world.heightAt(s.x + px * k, s.z + pz * k); if (Math.abs(h - s.groundY) > 0.6) buried.push(s.id + ':rail@' + k); }
+      for (const c of rocks) if (core.segDist(c.x, c.z, s.x - px * s.railLen / 2, s.z - pz * s.railLen / 2, s.x + px * s.railLen / 2, s.z + pz * s.railLen / 2) < c.r + 3) inRock.push(s.id + ':rail');
+    }
+  }
+  check('no target spawns inside the terrain', buried.length === 0, buried.slice(0, 5));
+  check('no target spawns inside rocks or trees', inRock.length === 0, [...new Set(inRock)].slice(0, 5));
+  let lo = Infinity, hi = -Infinity, clear = Infinity;
+  for (const s of sites.filter(s => s.type === 'drone')) for (let t = 0; t < 120; t += 0.25) {
+    const p = core.dronePosition(s, t, TT.DRONE_SPEED); const g = world.heightAt(p.x, p.z);
+    lo = Math.min(lo, p.y - g); hi = Math.max(hi, p.y - g); clear = Math.min(clear, p.y - g);
+  }
+  check('drones fly loops 30–80 m above the ground', lo >= 28 && hi <= 82, { min: lo.toFixed(1), max: hi.toFixed(1) });
+  const rs = (type, r, d) => { const x = core.boardRingScore(type, r, d); return x ? x.points : 0; };
+  check('big board rings score 50 / 25 / 10', rs('bigBoard', 0.3) === 50 && rs('bigBoard', 1.0) === 25 && rs('bigBoard', 1.9) === 10 && rs('bigBoard', 2.1) === 0);
+  check('small board rings score 100 / 50 / 20', rs('smallBoard', 0.2) === 100 && rs('smallBoard', 0.6) === 50 && rs('smallBoard', 1.1) === 20);
+  check('Hard shrinks the inner rings', rs('bigBoard', 0.55, 'hard') === 25 && rs('bigBoard', 0.55, 'normal') === 50);
+}
+
 module.exports = { core, world, check, results, ballisticsTable, get fails() { return fails; } };
 if (require.main === module) {
   console.log(`\n${results.length - fails}/${results.length} checks passed`);

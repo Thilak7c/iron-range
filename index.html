@@ -139,6 +139,17 @@ const CFG = {
     MOUSE_RAD_PER_PX: 0.0021, // aim change per mouse pixel at sensitivity 1
     AIM_PITCH_MIN: -25, AIM_PITCH_MAX: 30,
   },
+  TARGETS: {
+    bigBoard:   { radius: 2.0, rings: [0.6, 1.3, 2.0], points: [50, 25, 10], centreY: 2.7 },   // centre / middle / outer
+    smallBoard: { radius: 1.2, rings: [0.35, 0.75, 1.2], points: [100, 50, 20], centreY: 1.9 },
+    popup: 75, barrels: 40, moving: 150, drone: 200,
+    HARD_RING_SCALE: 0.72,   // Hard: centre and middle rings shrink
+    RESET_TIME: 10,          // fallen boards stand up again after this many seconds
+    POPUP_UP: 6, POPUP_GAP: 1.2,
+    MOVING_SPEED: 4, MOVING_SPEED_HARD: 6.5,   // m/s along the rail
+    DRONE_SPEED: 8, DRONE_SPEED_HARD: 11,
+    DRONE_HIT_RADIUS: 1.3,
+  },
   GRAVITY: 9.81,
   SOUND_SPEED: 343,          // m/s — impact sounds are delayed by distance
   SHELL: {
@@ -232,7 +243,7 @@ function buildLayout() {
   [[-17, 326], [15, 388], [-31, 452], [5, 496]].forEach(([b, d]) => add('smallBoard', 'mid', b, d));
   [[-8, 318], [22, 342], [-24, 378], [9, 424], [-12, 466], [27, 474]].forEach(([b, d]) => add('popup', 'mid', b, d));
   [[-1, 360], [31, 410], [-19, 425]].forEach(([b, d]) => add('barrels', 'mid', b, d));
-  [[-9, 380, 42, 70], [16, 430, 62, 85], [2, 335, 34, 55], [-24, 470, 76, 75]].forEach(([b, d, h, r], k) =>
+  [[-9, 380, 42, 70], [16, 430, 62, 85], [2, 335, 34, 55], [-24, 470, 70, 75]].forEach(([b, d, h, r], k) =>
     add('drone', 'sky', b, d, { height: h, loopR: r, phase: k * 1.7 }));
   // Far zone (600–900 m): small boards on the hillside and moving targets on rails
   [[-14, 618], [12, 688], [-27, 768], [22, 838], [3, 892]].forEach(([b, d]) => add('smallBoard', 'far', b, d));
@@ -404,7 +415,59 @@ function buildWorld(seed = CFG.SEED) {
     N, S, cell, half, size, H, noise, heightAt, groundAt, normalAt, slopeDegAt, waterLevel, waterDepthAt, trackDistAt };
   for (const k of ['tower', 'flag', 'crate']) L[k].y = heightAt(L[k].x, L[k].z);
   scatterProps(world);
+  addTargetColliders(world);
   return world;
+}
+
+// Target stands and rails block the tank (shells test the targets themselves instead).
+function addTargetColliders(world) {
+  for (const s of world.sites) {
+    s.yaw = Math.atan2(world.pad.x - s.x, world.pad.z - s.z);          // faces the start pad
+    const rx = Math.cos(s.yaw), rz = -Math.sin(s.yaw);                // board's sideways direction
+    const add = (x, z, r, top) => world.colliders.add({ x, z, r, kind: 'target', site: s.id, bottom: s.groundY - 1, top: s.groundY + top });
+    if (s.type === 'bigBoard') { add(s.x + rx * 1.9, s.z + rz * 1.9, 0.3, 5); add(s.x - rx * 1.9, s.z - rz * 1.9, 0.3, 5); }
+    else if (s.type === 'smallBoard') { add(s.x + rx * 1.15, s.z + rz * 1.15, 0.25, 3.2); add(s.x - rx * 1.15, s.z - rz * 1.15, 0.25, 3.2); }
+    else if (s.type === 'barrels') add(s.x, s.z, 1.4, 2.4);
+    else if (s.type === 'moving') { const px = Math.cos(s.bearing * DEG), pz = Math.sin(s.bearing * DEG), h = s.railLen / 2 + 0.6; add(s.x + px * h, s.z + pz * h, 0.5, 1); add(s.x - px * h, s.z - pz * h, 0.5, 1); }
+    else if (s.type === 'drone') s.baseY = world.heightAt(s.x, s.z) + s.height;
+  }
+}
+// Drone dummy position on its loop at time t (pure, so tests can check the flight path).
+function dronePosition(site, t, speed, out = {}) {
+  const w = speed / site.loopR, a = site.phase + w * t;
+  out.x = site.x + Math.cos(a) * site.loopR;
+  out.z = site.z + Math.sin(a) * site.loopR * 0.8;
+  out.y = site.baseY + Math.sin(a * 2 + site.phase) * 3;
+  out.heading = Math.atan2(-Math.sin(a), Math.cos(a) * 0.8);
+  return out;
+}
+// Direction that makes a shell from the muzzle (m) pass through point p (iterative correction).
+function solveAim(mx, my, mz, px, py, pz, wind) {
+  let ax = px, ay = py, az = pz, dir = null, tFlight = 0;
+  const H = Math.hypot(px - mx, pz - mz);
+  for (let it = 0; it < 8; it++) {
+    const dx = ax - mx, dy = ay - my, dz = az - mz, L = Math.hypot(dx, dy, dz);
+    dir = { x: dx / L, y: dy / L, z: dz / L };
+    const sh = createShell(mx, my, mz, dir.x, dir.y, dir.z);
+    let px0 = sh.x, py0 = sh.y, pz0 = sh.z;
+    while (Math.hypot(sh.x - mx, sh.z - mz) < H && sh.t < 12) { px0 = sh.x; py0 = sh.y; pz0 = sh.z; stepShell(sh, 1 / 240, wind); }
+    const d0 = Math.hypot(px0 - mx, pz0 - mz), d1 = Math.hypot(sh.x - mx, sh.z - mz), f = d1 > d0 ? (H - d0) / (d1 - d0) : 1;
+    const hx = px0 + (sh.x - px0) * f, hy = py0 + (sh.y - py0) * f, hz = pz0 + (sh.z - pz0) * f;
+    tFlight = sh.t;
+    const ex = px - hx, ey = py - hy, ez = pz - hz;
+    if (Math.hypot(ex, ey, ez) < 0.01) break;
+    ax += ex; ay += ey; az += ez;
+  }
+  return { dir, tFlight };
+}
+// Ring scoring for the round boards: distance from the board centre -> points and label.
+function boardRingScore(type, r, difficulty) {
+  const T = CFG.TARGETS[type];
+  const k = difficulty === 'hard' ? CFG.TARGETS.HARD_RING_SCALE : 1;
+  const rings = [T.rings[0] * k, T.rings[1] * k, T.rings[2]];
+  const labels = ['Centre!', 'Middle', 'Outer'];
+  for (let i = 0; i < 3; i++) if (r <= rings[i]) return { points: T.points[i], label: labels[i], ring: i };
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,7 +785,8 @@ function elevationForRange(R, h0 = 0) {
 
 const __core = { CFG, clamp, lerp, smoothstep, DEG, wrapAngle, mulberry32, makeNoise2D, sampleCurve, buildLayout, buildWorld, applyWorldEdge, segDist, makeColliderGrid,
   approach, createTankState, tankContactHeights, tankPlaneY, settleTank, stepTank, createTurretState, stepTurret,
-  raycastTerrain, createShell, stepShell, simulateShell, elevationForRange };
+  raycastTerrain, createShell, stepShell, simulateShell, elevationForRange,
+  addTargetColliders, dronePosition, boardRingScore, solveAim };
 /* @core-end */
 
 // ============================================================================
@@ -2115,7 +2179,7 @@ const predictMarker = new THREE.Mesh(new THREE.RingGeometry(1.1, 1.6, 32).rotate
   new THREE.MeshBasicMaterial({ color: 0xffe08a, transparent: true, opacity: 0.45, depthWrite: false, depthTest: false, toneMapped: false }));
 predictMarker.renderOrder = 5; predictMarker.visible = false; scene.add(predictMarker);
 
-const DIRT_COL = new THREE.Color(0x6e5a42), DEBRIS_COL = new THREE.Color(0x3d3326), FIRE_COL = new THREE.Color(0xffb050), SMOKE_COL = new THREE.Color(0x8d8a84), WATER_COL = new THREE.Color(0xe8f0f2);
+const SPLINTER_COL = new THREE.Color(0xb08a5c), DIRT_COL = new THREE.Color(0x6e5a42), DEBRIS_COL = new THREE.Color(0x3d3326), FIRE_COL = new THREE.Color(0xffb050), SMOKE_COL = new THREE.Color(0x8d8a84), WATER_COL = new THREE.Color(0xe8f0f2);
 
 function canFire() { return isPlaying() && gun.reload <= 0 && (gun.ammo > 0 || gun.unlimited) && !(window.__IR && window.__IR.noFire); }
 function fire() {
@@ -2157,7 +2221,7 @@ function segmentVsColliders(x0, y0, z0, x1, y1, z1) {
   world.colliders.query((x0 + x1) / 2, (z0 + z1) / 2, Math.hypot(x1 - x0, z1 - z0) / 2 + 5, _cols);
   let best = null;
   for (const c of _cols) {
-    if (c.disabled || c.kind === 'post' || c.kind === 'sign') continue;
+    if (c.disabled || c.kind === 'post' || c.kind === 'sign' || c.kind === 'target') continue;
     const dx = x1 - x0, dz = z1 - z0, fx = x0 - c.x, fz = z0 - c.z;
     const a = dx * dx + dz * dz, b = 2 * (fx * dx + fz * dz), cc = fx * fx + fz * fz - c.r * c.r * 0.7;
     if (a < 1e-9) continue;
@@ -2175,6 +2239,12 @@ function impactEffects(x, y, z, kind, t) {
   if (water) {
     for (let k = 0; k < 40; k++) smoke.emit(x, world.waterLevel, z, (Math.random() - 0.5) * 6, 8 + Math.random() * 14, (Math.random() - 0.5) * 6, 1.6, 0.8, 3.2, 0.6, WATER_COL, 0.6, 9.81);
     for (let k = 0; k < 10; k++) smoke.emit(x, world.waterLevel + 1, z, (Math.random() - 0.5) * 3, 2, (Math.random() - 0.5) * 3, 2.2, 2, 6, 0.3, WATER_COL, 1, 0);
+  } else if (kind === 'target') {
+    // target hit: sparks, a grey puff and splinters (no dirt cloud in the sky)
+    for (let k = 0; k < 18; k++) glow.emit(x, y, z, (Math.random() - 0.5) * 18, (Math.random() - 0.2) * 14, (Math.random() - 0.5) * 18, 0.25, 0.9, 0.3, 1, FIRE_COL, 6);
+    for (let k = 0; k < 12; k++) smoke.emit(x, y, z, (Math.random() - 0.5) * 4, 1 + Math.random() * 3, (Math.random() - 0.5) * 4, 1.8, 1.2, 5, 0.45, SMOKE_COL, 1.2, -0.2);
+    for (let k = 0; k < 20; k++) smoke.emit(x, y, z, (Math.random() - 0.5) * 10, 3 + Math.random() * 8, (Math.random() - 0.5) * 10, 1.4, 0.2, 0.16, 1, SPLINTER_COL, 0.3, 14);
+    if (y - heightAt(x, z) < 4) for (let k = 0; k < 8; k++) smoke.emit(x + (Math.random() - 0.5) * 3, heightAt(x, z) + 0.4, z + (Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3, 1.5, (Math.random() - 0.5) * 3, 2, 1.5, 5, 0.35, DUST_COL, 1.2, 0);
   } else {
     for (let k = 0; k < 26; k++) smoke.emit(x + (Math.random() - 0.5) * 2, y + 0.4, z + (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 7, 3 + Math.random() * 9, (Math.random() - 0.5) * 7, 2.6 + Math.random() * 1.8, 2.2, 9.5, 0.72, DIRT_COL, 1.3, 1.5);
     for (let k = 0; k < 36; k++) smoke.emit(x, y + 0.3, z, (Math.random() - 0.5) * 16, 6 + Math.random() * 14, (Math.random() - 0.5) * 16, 1.6 + Math.random(), 0.28, 0.22, 1, DEBRIS_COL, 0.2, 18);
@@ -2259,6 +2329,303 @@ function updateReloadUI() {
   if (txt !== lastAmmoTxt) { ammoEl.textContent = txt; lastAmmoTxt = txt; }
 }
 
+// ============================================================================
+// TARGETS — boards, pop-ups, barrel stacks, rail targets, drone dummies (Part 9)
+// Each target has hit "parts" (disc / rect / sphere in some object's local space).
+// ============================================================================
+loadMsg.textContent = 'Setting up targets…';
+const TG = CFG.TARGETS;
+const targets = [];
+const _inv = new THREE.Matrix4(), _a = new THREE.Vector3(), _b = new THREE.Vector3();
+// Segment p0->p1 against a part. Returns { t, local } or null.
+function segmentPart(part, x0, y0, z0, x1, y1, z1) {
+  _inv.copy(part.obj.matrixWorld).invert();
+  _a.set(x0, y0, z0).applyMatrix4(_inv); _b.set(x1, y1, z1).applyMatrix4(_inv);
+  if (part.shape === 'sphere') {
+    const dx = _b.x - _a.x, dy = _b.y - _a.y, dz = _b.z - _a.z, A = dx * dx + dy * dy + dz * dz;
+    const B = 2 * (_a.x * dx + _a.y * dy + _a.z * dz), C = _a.lengthSq() - part.r * part.r, D = B * B - 4 * A * C;
+    if (A < 1e-12 || D < 0) return null;
+    const t = (-B - Math.sqrt(D)) / (2 * A);
+    return t >= 0 && t <= 1 ? { t, lx: _a.x + dx * t, ly: _a.y + dy * t } : (C < 0 ? { t: 0, lx: _a.x, ly: _a.y } : null);
+  }
+  // disc / rect lie in the local z = 0 plane (thickness ignored)
+  if ((_a.z > 0) === (_b.z > 0)) return null;
+  const t = _a.z / (_a.z - _b.z), lx = _a.x + (_b.x - _a.x) * t, ly = _a.y + (_b.y - _a.y) * t;
+  if (part.shape === 'disc' ? Math.hypot(lx, ly) > part.r : (Math.abs(lx) > part.w / 2 || Math.abs(ly) > part.h / 2)) return null;
+  return { t, lx, ly };
+}
+function registerTarget(tg) {
+  targets.push(tg);
+  const seg = (x0, y0, z0, x1, y1, z1) => {
+    if (!tg.hittable()) return null;
+    let best = null;
+    for (const part of tg.parts) { const h = segmentPart(part, x0, y0, z0, x1, y1, z1); if (h && (!best || h.t < best.t)) { best = h; best.part = part; } }
+    if (!best) return null;
+    const info = tg.score(best);
+    if (!info) return null;
+    return { t: best.t, point: new THREE.Vector3(x0 + (x1 - x0) * best.t, y0 + (y1 - y0) * best.t, z0 + (z1 - z0) * best.t), target: tg, info, kind: 'target',
+      onHit: (h, sh) => tg.hit(h, sh) };
+  };
+  hitTargets.push({ segment: seg });
+  rayTargets.push({ target: tg, raycast(o, d) { const h = seg(o.x, o.y, o.z, o.x + d.x * 2500, o.y + d.y * 2500, o.z + d.z * 2500); return h ? h.t * 2500 : -1; } });
+  return tg;
+}
+
+// ----- textures -----
+function drawBoard(ctx, w, h, rings, outer) {
+  ctx.clearRect(0, 0, w, h);
+  const c = w / 2, k = c / outer;
+  ctx.fillStyle = '#efe7d4'; ctx.beginPath(); ctx.arc(c, c, c, 0, 7); ctx.fill();
+  ctx.fillStyle = '#26282a'; ctx.beginPath(); ctx.arc(c, c, rings[1] * k, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e2502c'; ctx.beginPath(); ctx.arc(c, c, rings[0] * k, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#1b1b1b'; ctx.lineWidth = w * 0.012;
+  for (const r of [rings[0], rings[1], outer * 0.985]) { ctx.beginPath(); ctx.arc(c, c, r * k, 0, 7); ctx.stroke(); }
+  ctx.strokeStyle = 'rgba(30,30,30,0.35)'; ctx.lineWidth = w * 0.004;
+  ctx.beginPath(); ctx.moveTo(c, 0); ctx.lineTo(c, h); ctx.moveTo(0, c); ctx.lineTo(w, c); ctx.stroke();
+}
+const boardTex = {};
+for (const type of ['bigBoard', 'smallBoard']) {
+  const cv = makeCanvas(256);
+  boardTex[type] = { canvas: cv, tex: canvasTexture(cv, { srgb: true, repeat: false }) };
+}
+function applyDifficultyToTargets(diff) {
+  for (const type of ['bigBoard', 'smallBoard']) {
+    const T = TG[type], k = diff === 'hard' ? TG.HARD_RING_SCALE : 1, b = boardTex[type];
+    drawBoard(b.canvas.getContext('2d'), 256, 256, [T.rings[0] * k, T.rings[1] * k], T.radius);
+    b.tex.needsUpdate = true;
+  }
+}
+applyDifficultyToTargets(settings.difficulty);
+const woodMat = new THREE.MeshStandardMaterial({ color: 0x7a5d3e, roughness: 0.9 });
+const metalMat = new THREE.MeshStandardMaterial({ color: 0x55595a, roughness: 0.5, metalness: 0.6 });
+const boardEdgeMat = new THREE.MeshStandardMaterial({ color: 0xcfc6b2, roughness: 0.85 });
+const popTex = canvasTexture(textCanvas(128, 160, (ctx, w, h) => {
+  ctx.fillStyle = '#3f5a3a'; ctx.fillRect(0, 0, w, h); ctx.strokeStyle = '#efe7d4'; ctx.lineWidth = 6; ctx.strokeRect(5, 5, w - 10, h - 10);
+  ctx.fillStyle = '#efe7d4'; ctx.beginPath(); ctx.arc(w / 2, h * 0.42, 34, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e2502c'; ctx.beginPath(); ctx.arc(w / 2, h * 0.42, 14, 0, 7); ctx.fill();
+  ctx.fillStyle = '#efe7d4'; ctx.font = 'bold 22px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('75', w / 2, h * 0.86);
+}), { srgb: true, repeat: false });
+const movTex = canvasTexture(textCanvas(256, 200, (ctx, w, h) => {
+  ctx.fillStyle = '#f0d23c'; ctx.fillRect(0, 0, w, h);
+  for (let k = -4; k < 12; k++) { ctx.fillStyle = '#26282a'; ctx.beginPath(); ctx.moveTo(k * 40, h); ctx.lineTo(k * 40 + 20, h); ctx.lineTo(k * 40 + 20 + 30, h - 30); ctx.lineTo(k * 40 + 30, h - 30); ctx.fill(); }
+  ctx.fillStyle = '#efe7d4'; ctx.beginPath(); ctx.arc(w / 2, h * 0.42, 62, 0, 7); ctx.fill();
+  ctx.fillStyle = '#26282a'; ctx.beginPath(); ctx.arc(w / 2, h * 0.42, 40, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e2502c'; ctx.beginPath(); ctx.arc(w / 2, h * 0.42, 18, 0, 7); ctx.fill();
+}), { srgb: true, repeat: false });
+const barrelTex = canvasTexture(textCanvas(128, 64, (ctx, w, h) => {
+  ctx.fillStyle = '#b5452c'; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#e9e2d0'; ctx.fillRect(0, h * 0.42, w, h * 0.16);
+  ctx.fillStyle = 'rgba(50,30,20,0.5)'; for (const y of [0.12, 0.88]) ctx.fillRect(0, h * y - 2, w, 4);
+  for (let k = 0; k < 40; k++) { ctx.fillStyle = `rgba(70,40,25,${Math.random() * 0.25})`; ctx.fillRect(Math.random() * w, Math.random() * h, 3 + Math.random() * 10, 2 + Math.random() * 5); }
+}), { srgb: true });
+
+// fall/raise animation for hinged boards: hinge.rotation.x goes 0 (up) -> -PI/2 (flat, fell backwards)
+function animateHinge(tg, dt) {
+  const target = tg.down ? -Math.PI / 2 + 0.06 : 0;
+  const speed = tg.down ? 3.2 : 1.6;
+  tg.hinge.rotation.x = approach(tg.hinge.rotation.x, target, speed * dt * (tg.down ? 1 + Math.abs(tg.hinge.rotation.x) * 2 : 1));
+}
+
+function makeBoardTarget(site) {
+  const T = TG[site.type], big = site.type === 'bigBoard';
+  const g = new THREE.Group(); g.position.set(site.x, site.groundY, site.z); g.rotation.y = site.yaw; scene.add(g);
+  const legX = big ? 1.9 : 1.15, legH = T.centreY + T.radius * 0.35;
+  for (const s of [-1, 1]) { const leg = new THREE.Mesh(new THREE.BoxGeometry(0.14, legH, 0.14).translate(0, legH / 2, -0.25), woodMat); leg.position.x = s * legX; leg.castShadow = true; g.add(leg); }
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(legX * 2 + 0.3, 0.12, 0.12).translate(0, T.centreY - T.radius + 0.05, -0.25), woodMat); g.add(bar);
+  const hinge = new THREE.Group(); hinge.position.set(0, T.centreY - T.radius, -0.12); g.add(hinge);
+  const face = new THREE.Group(); face.position.set(0, T.radius, 0); hinge.add(face);
+  const disc = new THREE.Mesh(new THREE.CylinderGeometry(T.radius, T.radius, 0.09, 40).rotateX(Math.PI / 2), [boardEdgeMat, new THREE.MeshStandardMaterial({ map: boardTex[site.type].tex, roughness: 0.8 }), boardEdgeMat]);
+  disc.castShadow = true; disc.receiveShadow = true; face.add(disc);
+  const tg = { site, type: site.type, zone: site.zone, group: g, hinge, down: false, timer: 0,
+    parts: [{ obj: face, shape: 'disc', r: T.radius }],
+    hittable() { return !this.down; },
+    score(h) { const rs = boardRingScore(this.type, Math.hypot(h.lx, h.ly), settings.difficulty); return rs && { base: rs.points, label: rs.label, ring: rs.ring }; },
+    hit() { this.down = true; this.timer = TG.RESET_TIME; },
+    update(dt) { if (this.down) { this.timer -= dt; if (this.timer <= 0) this.down = false; } animateHinge(this, dt); },
+    reset() { this.down = false; this.timer = 0; this.hinge.rotation.x = 0; },
+  };
+  return registerTarget(tg);
+}
+
+// Pop-ups: lie flat, pop up for POPUP_UP seconds, then drop; a director picks the next one.
+function makePopupTarget(site) {
+  const g = new THREE.Group(); g.position.set(site.x, site.groundY, site.z); g.rotation.y = site.yaw; scene.add(g);
+  const base = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.3, 0.7).translate(0, 0.15, 0), metalMat); base.castShadow = true; g.add(base);
+  const hinge = new THREE.Group(); hinge.position.set(0, 0.3, 0); g.add(hinge);
+  const face = new THREE.Group(); face.position.set(0, 1.05, 0.05); hinge.add(face);
+  const panel = new THREE.Mesh(new THREE.BoxGeometry(1.6, 2.0, 0.06), [0, 1, 2, 3, 4, 5].map(i => i === 4 ? new THREE.MeshStandardMaterial({ map: popTex, roughness: 0.8 }) : new THREE.MeshStandardMaterial({ color: 0x3f5a3a })));
+  panel.castShadow = true; face.add(panel);
+  hinge.rotation.x = -Math.PI / 2 + 0.06;
+  const tg = { site, type: 'popup', zone: site.zone, group: g, hinge, down: true, up: 0, timer: 0,
+    parts: [{ obj: face, shape: 'rect', w: 1.6, h: 2.0 }],
+    hittable() { return !this.down && this.hinge.rotation.x > -0.5; },
+    score() { return { base: TG.popup, label: 'Pop-up' }; },
+    hit() { this.down = true; popDirector.next = TG.POPUP_GAP; },
+    raise() { this.down = false; this.up = TG.POPUP_UP; },
+    update(dt) { if (!this.down) { this.up -= dt; if (this.up <= 0) { this.down = true; popDirector.next = TG.POPUP_GAP; } } animateHinge(this, dt); },
+    reset() { this.down = true; this.hinge.rotation.x = -Math.PI / 2 + 0.06; },
+  };
+  return registerTarget(tg);
+}
+const popDirector = { next: 1.5, last: null };
+function updatePopDirector(dt) {
+  const pops = targets.filter(t => t.type === 'popup');
+  if (pops.some(p => !p.down)) return;
+  popDirector.next -= dt;
+  if (popDirector.next > 0) return;
+  const choices = pops.filter(p => p !== popDirector.last);
+  const pick = choices[Math.floor(Math.random() * choices.length)];
+  pick.raise(); popDirector.last = pick; popDirector.next = TG.POPUP_GAP;
+}
+
+// Barrel stacks: one instanced mesh for all barrels; a hit scatters the stack with simple physics.
+const BARREL_R = 0.3, BARREL_H = 0.9;
+const barrelStacks = world.sites.filter(s => s.type === 'barrels');
+const barrelMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(BARREL_R, BARREL_R, BARREL_H, 14), new THREE.MeshStandardMaterial({ map: barrelTex, roughness: 0.6, metalness: 0.3 }), barrelStacks.length * 6);
+barrelMesh.castShadow = barrelMesh.receiveShadow = true; barrelMesh.frustumCulled = false;
+scene.add(barrelMesh);
+const STACK = [[-0.62, 0], [0, 0], [0.62, 0], [-0.31, 1], [0.31, 1], [0, 2]];   // x offset, layer
+function makeBarrelTarget(site, idx) {
+  const g = new THREE.Group(); g.position.set(site.x, site.groundY, site.z); g.rotation.y = site.yaw; scene.add(g);
+  const pallet = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.15, 1.2).translate(0, 0.075, 0), woodMat); pallet.receiveShadow = pallet.castShadow = true; g.add(pallet);
+  g.updateMatrixWorld(true);
+  const barrels = STACK.map(([ox, layer], k) => {
+    const o = new THREE.Object3D(); o.position.set(ox, 0.15 + BARREL_H / 2 + layer * BARREL_H, 0); g.add(o);
+    return { o, home: o.position.clone(), pos: new THREE.Vector3(), vel: new THREE.Vector3(), q: new THREE.Quaternion(), spin: new THREE.Vector3(), inst: idx * 6 + k };
+  });
+  const collider = world.colliders.list.find(c => c.kind === 'target' && c.site === site.id);
+  const tg = { site, type: 'barrels', zone: site.zone, group: g, scattered: false, timer: 0, barrels, collider,
+    parts: barrels.map(b => ({ obj: b.o, shape: 'sphere', r: 0.5 })),
+    hittable() { return !this.scattered; },
+    score() { return { base: TG.barrels, label: 'Barrels' }; },
+    hit(h) {
+      this.scattered = true; this.timer = TG.RESET_TIME; if (this.collider) this.collider.disabled = true;
+      for (const b of this.barrels) {
+        b.o.getWorldPosition(b.pos); b.o.getWorldQuaternion(b.q);
+        _v.copy(b.pos).sub(h.point); const d = Math.max(0.4, _v.length()); _v.normalize();
+        b.vel.copy(_v).multiplyScalar(9 / d + 3).add(_s.set((Math.random() - 0.5) * 3, 5 + Math.random() * 5, (Math.random() - 0.5) * 3));
+        b.spin.set((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 14);
+      }
+    },
+    update(dt) {
+      if (this.scattered) {
+        this.timer -= dt;
+        for (const b of this.barrels) {
+          b.vel.y -= CFG.GRAVITY * dt; b.pos.addScaledVector(b.vel, dt);
+          const gy = heightAt(b.pos.x, b.pos.z) + BARREL_R;
+          if (b.pos.y < gy) { b.pos.y = gy; if (b.vel.y < 0) b.vel.y *= -0.35; b.vel.x *= 0.7; b.vel.z *= 0.7; b.spin.multiplyScalar(0.7); }
+          _q.setFromEuler(_e.set(b.spin.x * dt, b.spin.y * dt, b.spin.z * dt)); b.q.multiply(_q);
+          barrelMesh.setMatrixAt(b.inst, _m.compose(b.pos, b.q, _s.set(1, 1, 1)));
+        }
+        if (this.timer <= 0) this.reset();
+      }
+    },
+    reset() {
+      this.scattered = false; if (this.collider) this.collider.disabled = false;
+      g.updateMatrixWorld(true);
+      for (const b of this.barrels) { b.o.position.copy(b.home); b.o.updateMatrixWorld(true); barrelMesh.setMatrixAt(b.inst, b.o.matrixWorld); }
+    },
+  };
+  tg.reset();
+  return registerTarget(tg);
+}
+
+// Moving targets: a board on a carriage sliding back and forth on a rail
+function makeMovingTarget(site) {
+  const g = new THREE.Group(); g.position.set(site.x, site.groundY, site.z); g.rotation.y = site.yaw; scene.add(g);
+  const L = site.railLen;
+  for (const s of [-0.45, 0.45]) { const r = new THREE.Mesh(new THREE.BoxGeometry(L + 1, 0.1, 0.1).translate(0, 0.18, s), metalMat); r.castShadow = true; g.add(r); }
+  for (let k = -L / 2; k <= L / 2; k += 2) { const sl = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.12, 1.3).translate(k, 0.06, 0), woodMat); g.add(sl); }
+  for (const s of [-1, 1]) { const stop = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.8, 1.3).translate(s * (L / 2 + 0.6), 0.4, 0), new THREE.MeshStandardMaterial({ color: 0xd9a531 })); stop.castShadow = true; g.add(stop); }
+  const cart = new THREE.Group(); g.add(cart);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.4, 1.1).translate(0, 0.45, 0), new THREE.MeshStandardMaterial({ color: 0x3a3f3c, metalness: 0.4, roughness: 0.6 })); body.castShadow = true; cart.add(body);
+  const hinge = new THREE.Group(); hinge.position.set(0, 0.65, 0); cart.add(hinge);
+  const face = new THREE.Group(); face.position.set(0, 0.95, 0.05); hinge.add(face);
+  const panel = new THREE.Mesh(new THREE.BoxGeometry(2.0, 1.7, 0.06), [0, 1, 2, 3, 4, 5].map(i => i === 4 ? new THREE.MeshStandardMaterial({ map: movTex, roughness: 0.8 }) : new THREE.MeshStandardMaterial({ color: 0xd9b22c })));
+  panel.castShadow = true; face.add(panel);
+  const tg = { site, type: 'moving', zone: site.zone, group: g, hinge, cart, down: false, timer: 0, s: Math.random() * 10, dir: 1,
+    parts: [{ obj: face, shape: 'rect', w: 2.0, h: 1.7 }],
+    hittable() { return !this.down; },
+    score() { return { base: TG.moving, label: 'Moving' }; },
+    hit() { this.down = true; this.timer = TG.RESET_TIME; },
+    update(dt) {
+      if (this.down) { this.timer -= dt; if (this.timer <= 0) this.down = false; }
+      else {
+        const v = settings.difficulty === 'hard' ? TG.MOVING_SPEED_HARD : TG.MOVING_SPEED, half = L / 2 - 1.2;
+        this.s += v * dt;
+        const ph = (this.s % (half * 4)) / (half * 4);
+        const tri = ph < 0.5 ? ph * 4 - 1 : 3 - ph * 4;
+        cart.position.x = half * Math.sin(tri * Math.PI / 2);
+      }
+      animateHinge(this, dt);
+    },
+    reset() { this.down = false; this.hinge.rotation.x = 0; },
+  };
+  return registerTarget(tg);
+}
+
+// Drone dummies: quad frame, spinning rotors, blinking lights; a hit sends them tumbling down.
+const ledRed = new THREE.MeshBasicMaterial({ color: 0xff3020, toneMapped: false }), ledGreen = new THREE.MeshBasicMaterial({ color: 0x40ff60, toneMapped: false }), ledOff = new THREE.MeshBasicMaterial({ color: 0x222222 });
+const rotorMat = new THREE.MeshBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.35, depthWrite: false, side: THREE.DoubleSide });
+function makeDroneTarget(site) {
+  const g = new THREE.Group(); scene.add(g);
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.5 }), accent = new THREE.MeshStandardMaterial({ color: 0xe2502c, roughness: 0.5 });
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.25, 0.9), bodyMat); body.castShadow = true; g.add(body);
+  g.add(new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.08, 0.5).translate(0, 0.16, 0), accent));
+  const rotors = [];
+  for (const [x, z] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 1.0).rotateY(Math.atan2(x, z)).translate(x * 0.35, 0, z * 0.35), bodyMat); g.add(arm);
+    const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.14, 10).translate(x * 0.7, 0.05, z * 0.7), accent); g.add(motor);
+    const rotor = new THREE.Mesh(new THREE.CircleGeometry(0.42, 18).rotateX(-Math.PI / 2), rotorMat); rotor.position.set(x * 0.7, 0.13, z * 0.7); g.add(rotor); rotors.push(rotor);
+  }
+  const leds = [new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 6), ledRed), new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 6), ledGreen)];
+  leds[0].position.set(-0.3, -0.12, 0.45); leds[1].position.set(0.3, -0.12, 0.45); g.add(...leds);
+  const hitObj = new THREE.Object3D(); g.add(hitObj);
+  const tg = { site, type: 'drone', zone: site.zone, group: g, state: 'fly', timer: 0, t0: 0, vel: new THREE.Vector3(), spin: 0,
+    parts: [{ obj: hitObj, shape: 'sphere', r: TG.DRONE_HIT_RADIUS }],
+    hittable() { return this.state === 'fly'; },
+    score() { return { base: TG.drone, label: 'Drone' }; },
+    hit(h, sh) { this.state = 'fall'; this.timer = TG.RESET_TIME; this.vel.set(sh.vx * 0.01, 2, sh.vz * 0.01); this.spin = 6 + Math.random() * 6; },
+    update(dt, t) {
+      for (const r of rotors) r.rotation.y += dt * (this.state === 'fly' ? 40 : 5);
+      const blink = Math.floor(t * 2.5 + site.phase) % 2 === 0;
+      leds[0].material = blink ? ledRed : ledOff; leds[1].material = !blink ? ledGreen : ledOff;
+      if (this.state === 'fly') {
+        this.t0 += dt;
+        const p = dronePosition(site, this.t0, settings.difficulty === 'hard' ? TG.DRONE_SPEED_HARD : TG.DRONE_SPEED, _dp);
+        g.position.set(p.x, p.y, p.z); g.rotation.set(0.12, p.heading, 0.18, 'YXZ');
+      } else if (this.state === 'fall') {
+        this.vel.y -= CFG.GRAVITY * dt; g.position.addScaledVector(this.vel, dt);
+        g.rotation.y += this.spin * dt; g.rotation.z += dt * 2;
+        if (Math.random() < 0.7) smoke.emit(g.position.x, g.position.y, g.position.z, 0, 1, 0, 2.2, 0.8, 3.5, 0.45, SMOKE_COL, 0.8, -0.3);
+        if (g.position.y < heightAt(g.position.x, g.position.z) + 0.3) { this.state = 'down'; g.visible = false; impactEffects(g.position.x, g.position.y, g.position.z, 'ground', t); }
+        this.timer -= dt;
+      } else { this.timer -= dt; if (this.timer <= 0) this.reset(); }
+    },
+    reset() { this.state = 'fly'; g.visible = true; },
+  };
+  return registerTarget(tg);
+}
+const _dp = {};
+
+let barrelIdx = 0;
+for (const site of world.sites) {
+  if (site.type === 'bigBoard' || site.type === 'smallBoard') makeBoardTarget(site);
+  else if (site.type === 'popup') makePopupTarget(site);
+  else if (site.type === 'barrels') makeBarrelTarget(site, barrelIdx++);
+  else if (site.type === 'moving') makeMovingTarget(site);
+  else if (site.type === 'drone') makeDroneTarget(site);
+}
+barrelMesh.instanceMatrix.needsUpdate = true;
+function updateTargets(dt, t) {
+  updatePopDirector(dt);
+  const frozen = window.__IR && window.__IR.freezeTargets;
+  for (const tg of targets) { tg.update(frozen ? 0 : dt, t); tg.group.updateMatrixWorld(true); }
+  barrelMesh.instanceMatrix.needsUpdate = true;
+}
+systems.push({ update: updateTargets });
+function resetTargets() { for (const tg of targets) tg.reset(); popDirector.next = 1.5; barrelMesh.instanceMatrix.needsUpdate = true; }
+
 shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
 
 // ============================================================================
@@ -2287,6 +2654,18 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
+  targets, resetTargets, solveAim, applyDifficultyToTargets,
+  // spawn a shell from `from` (default: 70 m in front of the target, towards the pad) aimed at a target's hit-part centre
+  testShot(idx, from) {
+    const tg = targets[idx]; tg.group.updateMatrixWorld(true);
+    const P = new THREE.Vector3(); tg.parts[0].obj.getWorldPosition(P);
+    const o = from || new THREE.Vector3(tg.site.x + Math.sin(tg.site.yaw) * 70, P.y + 3, tg.site.z + Math.cos(tg.site.yaw) * 70);
+    const sol = solveAim(o.x, o.y, o.z, P.x, P.y, P.z, wind);
+    const sh = createShell(o.x, o.y, o.z, sol.dir.x, sol.dir.y, sol.dir.z); sh.id = ++gun.shotsFired; sh.prevX = sh.x; sh.prevY = sh.y; sh.prevZ = sh.z;
+    sh.tracer = tracerPool[0]; sh.tracer.visible = true; shells.push(sh);
+    for (const l of shotListeners) l({ type: 'fired', shell: sh });
+    return { target: tg.type, aimPoint: P.toArray().map(v => +v.toFixed(1)) };
+  },
   fire, gun, shells, simulateShell, elevationForRange, hitTargets, shotListeners, get wind() { return wind; }, set wind(v) { wind = v; },
   aim, aimDelta: applyAimDelta, get turret() { return turretState; }, cam, rangefinder, castRay, aimTarget,
   glInfo() {
