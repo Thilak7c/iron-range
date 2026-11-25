@@ -34,7 +34,7 @@
   #lockHint .lh-box { padding: 18px 30px; border-radius: 10px; background: var(--hud-strong); border: 1px solid var(--line); text-align: center; }
   #lockHint .lh-t { font: 700 24px var(--sans); color: var(--accent); letter-spacing: .05em; }
   #lockHint .lh-s { margin-top: 6px; color: var(--dim); font-size: 14px; }
-  #turretInd { position: fixed; left: 14px; bottom: 64px; z-index: 4; background: var(--hud); border: 1px solid var(--line); border-radius: 8px; }
+  #turretInd { position: fixed; left: 14px; bottom: 84px; z-index: 4; background: var(--hud); border: 1px solid var(--line); border-radius: 8px; }
   label.dev { display: flex; align-items: center; gap: 6px; font: 13px var(--sans); color: var(--ink); background: var(--hud-strong); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
   #scope { position: fixed; inset: 0; z-index: 3; pointer-events: none;
     background: radial-gradient(circle at 50% 50%, rgba(0,0,0,0) 0, rgba(0,0,0,0) 41vmin, rgba(4,6,5,0.55) 41.3vmin, rgba(4,6,5,0.94) 43vmin); }
@@ -53,8 +53,23 @@
   #crosshair.on div { background: var(--good); }
   #gunMarker { position: fixed; left: -9px; top: -9px; width: 18px; height: 18px; border: 2px solid rgba(242,179,61,0.9); border-radius: 50%; z-index: 3; pointer-events: none; }
   .hud-box { position: fixed; z-index: 4; padding: 6px 12px; border-radius: 8px; background: var(--hud); border: 1px solid var(--line); font: 700 15px var(--mono); color: var(--ink); }
-  #rangeBox { right: 14px; bottom: 14px; }
-  #ammoBox { right: 14px; bottom: 56px; }
+  #rangeBox { right: 14px; bottom: 14px; min-width: 150px; text-align: right; }
+  #elevBox { right: 14px; bottom: 56px; min-width: 150px; text-align: right; }
+  #ammoBox { right: 14px; bottom: 98px; min-width: 150px; text-align: right; }
+  #ammoBox.low #ammoVal { color: var(--warn, #ff8a6a); }
+  #compass { position: fixed; left: 50%; top: 10px; transform: translateX(-50%); z-index: 4; border-radius: 8px; background: var(--hud); border: 1px solid var(--line); width: 420px; height: 40px; }
+  #mapBox { position: fixed; right: 14px; top: 14px; z-index: 4; padding: 6px; border-radius: 10px; background: var(--hud); border: 1px solid var(--line); }
+  #minimap { display: block; width: 220px; height: 220px; border-radius: 50%; }
+  .map-key { margin-top: 4px; font: 10px var(--sans); color: var(--dim); text-align: center; }
+  .map-key i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin: 0 2px 0 6px; vertical-align: -1px; }
+  .z-close { background: #f5e6b8; } .z-mid { background: #f2b33d; } .z-far { background: #ff6b4a; } .z-sky { background: #7fd3ff; }
+  #driveBox { left: 14px; bottom: 14px; min-width: 96px; }
+  #driveBox #speedVal { font-size: 22px; } #driveBox small { color: var(--dim); font-size: 12px; }
+  .boost { display: flex; align-items: center; gap: 6px; margin-top: 3px; } .boost .lbl { font-size: 10px; }
+  .boost .bar { flex: 1; height: 6px; min-width: 60px; border-radius: 3px; background: rgba(0,0,0,0.4); overflow: hidden; }
+  #boostFill { height: 100%; width: 100%; background: var(--accent); transform-origin: left; }
+  #boostFill.active { background: #7fd3ff; }
+  #hitFeed { top: 268px !important; }
   .reload-ring { position: absolute; width: 44px; height: 44px; left: -22px; top: -22px; transform: rotate(-90deg); overflow: visible; }
   .reload-ring circle { fill: none; stroke-width: 2.5; }
   .reload-ring .bg { stroke: rgba(0,0,0,0.35); }
@@ -227,6 +242,10 @@
 <div id="floaters" class="hud"></div>
 <div id="hitMarker"><i></i><i></i><i></i><i></i></div>
 <div id="rangeBox" class="hud-box hud">RNG <span id="rangeVal">----</span></div>
+<div id="elevBox" class="hud-box hud">ELEV <span id="elevVal">+0.0°</span></div>
+<canvas id="compass" class="hud" width="420" height="40"></canvas>
+<div id="mapBox" class="hud"><canvas id="minimap" width="220" height="220"></canvas><div class="map-key"><i class="z-close"></i>close <i class="z-mid"></i>mid <i class="z-far"></i>far <i class="z-sky"></i>sky</div></div>
+<div id="driveBox" class="hud-box hud"><div><span id="speedVal">0</span><small> km/h</small></div><div class="boost"><span class="lbl">BOOST</span><div class="bar"><div id="boostFill"></div></div></div></div>
 <div id="ammoBox" class="hud-box hud">AMMO <span id="ammoVal">20</span></div>
 
 
@@ -2916,6 +2935,128 @@ systems.push({ update(dt) {
 shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
 
 // ============================================================================
+// HUD — compass strip, mini-map, speed/boost, elevation (Part 13)
+// ============================================================================
+// Bearings: clockwise from north, north = -Z, east = +X.  A world yaw (forward = sin, cos) maps to 180° - yaw.
+const bearingOf = yaw => ((180 - yaw / DEG) % 360 + 360) % 360;
+const compassEl = document.getElementById('compass'), cctx = compassEl.getContext('2d');
+const COMPASS_LABELS = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' };
+function drawCompass() {
+  const w = compassEl.width, h = compassEl.height, c = cctx, span = 120, pxPerDeg = w / span;
+  const hull = bearingOf(ts.yaw), tur = bearingOf(ts.yaw + turretState.yaw);
+  c.clearRect(0, 0, w, h);
+  c.font = '700 13px ui-monospace, Consolas, monospace'; c.textAlign = 'center'; c.textBaseline = 'middle';
+  const start = Math.floor((hull - span / 2) / 5) * 5;
+  for (let d = start; d <= hull + span / 2; d += 5) {
+    const x = w / 2 + wrapAngle((d - hull) * DEG) / DEG * pxPerDeg, b = ((d % 360) + 360) % 360;
+    const edge = 1 - Math.abs(x - w / 2) / (w / 2);
+    c.globalAlpha = clamp(edge * 2.2, 0, 1);
+    if (COMPASS_LABELS[b] !== undefined) { c.fillStyle = b === 0 ? '#ff8a6a' : '#e9f1df'; c.fillText(COMPASS_LABELS[b], x, 14); c.fillRect(x - 1, 26, 2, 12); }
+    else if (b % 15 === 0) { c.fillStyle = 'rgba(233,241,223,0.7)'; c.font = '10px ui-monospace, Consolas, monospace'; c.fillText(String(b), x, 15); c.font = '700 13px ui-monospace, Consolas, monospace'; c.fillRect(x - 0.5, 29, 1, 9); }
+    else { c.fillStyle = 'rgba(233,241,223,0.45)'; c.fillRect(x - 0.5, 33, 1, 5); }
+  }
+  c.globalAlpha = 1;
+  // turret marker (orange triangle), clamped to the strip edge if it's out of view
+  let off = wrapAngle((tur - hull) * DEG) / DEG; const outside = Math.abs(off) > span / 2 - 3; off = clamp(off, -span / 2 + 3, span / 2 - 3);
+  const tx = w / 2 + off * pxPerDeg;
+  c.fillStyle = outside ? 'rgba(242,179,61,0.6)' : '#f2b33d';
+  c.beginPath(); c.moveTo(tx, 27); c.lineTo(tx - 6, 39); c.lineTo(tx + 6, 39); c.closePath(); c.fill();
+  // hull heading: centre line + numeric readout
+  c.fillStyle = '#e9f1df'; c.fillRect(w / 2 - 1, 0, 2, 6);
+  c.fillStyle = 'rgba(10,14,11,0.85)'; c.fillRect(w / 2 - 20, h - 13, 40, 13);
+  c.fillStyle = '#e9f1df'; c.font = '700 11px ui-monospace, Consolas, monospace'; c.fillText(String(Math.round(hull) % 360).padStart(3, '0'), w / 2, h - 6);
+}
+
+// Mini-map: the terrain is rendered once from the heightmap (colour + hill shading + water) into an offscreen canvas.
+const mapEl = document.getElementById('minimap'), mctx = mapEl.getContext('2d');
+const MAP_RES = 256, MAP_HALF = CFG.WORLD_SIZE / 2;
+const mapBase = (() => {
+  const cv = makeCanvas(MAP_RES), c = cv.getContext('2d'), img = c.createImageData(MAP_RES, MAP_RES), col = new THREE.Color();
+  const cell = CFG.WORLD_SIZE / MAP_RES;
+  for (let j = 0; j < MAP_RES; j++) for (let i = 0; i < MAP_RES; i++) {
+    const x = -MAP_HALF + (i + 0.5) * cell, z = -MAP_HALF + (j + 0.5) * cell;
+    const h = heightAt(x, z), hx = heightAt(x + cell, z) - heightAt(x - cell, z), hz = heightAt(x, z + cell) - heightAt(x, z - cell);
+    const nx = -hx / (2 * cell), nz = -hz / (2 * cell), ny = 1 / Math.hypot(nx, 1, nz);
+    terrainColour(x, z, h, ny, col);
+    const shade = clamp(0.75 + (nx * -0.6 + nz * -0.5) * ny * 1.6, 0.45, 1.25);   // light from the north-west
+    let r = col.r * shade, g = col.g * shade, b = col.b * shade;
+    const wd = world.waterDepthAt(x, z);
+    if (wd > 0) { const k = clamp(wd / 4, 0.3, 0.9); r = lerp(r, 0.10, k); g = lerp(g, 0.32, k); b = lerp(b, 0.48, k); }
+    if (world.trackDistAt && world.trackDistAt(x, z) < 3.5) { r = lerp(r, 0.55, 0.6); g = lerp(g, 0.45, 0.6); b = lerp(b, 0.32, 0.6); }
+    const o = (j * MAP_RES + i) * 4;
+    img.data[o] = clamp(Math.pow(r, 1 / 2.2) * 255, 0, 255); img.data[o + 1] = clamp(Math.pow(g, 1 / 2.2) * 255, 0, 255); img.data[o + 2] = clamp(Math.pow(b, 1 / 2.2) * 255, 0, 255); img.data[o + 3] = 255;
+  }
+  c.putImageData(img, 0, 0);
+  // pad, zone rings around the pad (100 m steps), world edge
+  const toPx = v => (v + MAP_HALF) / CFG.WORLD_SIZE * MAP_RES;
+  c.fillStyle = '#bfc3bd'; const ps = world.pad.half * 2 / CFG.WORLD_SIZE * MAP_RES; c.fillRect(toPx(world.pad.x) - ps / 2, toPx(world.pad.z) - ps / 2, ps, ps);
+  c.strokeStyle = 'rgba(255,255,255,0.18)'; c.lineWidth = 1;
+  for (const r of [200, 500, 900]) { c.beginPath(); c.arc(toPx(world.pad.x), toPx(world.pad.z), r / CFG.WORLD_SIZE * MAP_RES, 0, Math.PI * 2); c.stroke(); }
+  c.strokeStyle = 'rgba(255,120,90,0.7)'; c.setLineDash([4, 3]); c.beginPath(); c.arc(MAP_RES / 2, MAP_RES / 2, CFG.EDGE_RADIUS / CFG.WORLD_SIZE * MAP_RES, 0, Math.PI * 2); c.stroke();
+  return cv;
+})();
+const ZONE_COL = { close: '#f5e6b8', mid: '#f2b33d', far: '#ff6b4a', sky: '#7fd3ff' };
+const MAP_VIEW = 1300;               // metres shown across the mini-map (north-up, centred on the tank)
+let mapTimer = 0;
+function drawMinimap(dt) {
+  mapTimer -= dt; if (mapTimer > 0) return; mapTimer = 1 / 20;
+  const W = mapEl.width, c = mctx, k = W / MAP_VIEW;                 // px per metre
+  const toX = x => W / 2 + (x - ts.x) * k, toY = z => W / 2 + (z - ts.z) * k;
+  c.save();
+  c.clearRect(0, 0, W, W);
+  c.beginPath(); c.arc(W / 2, W / 2, W / 2, 0, Math.PI * 2); c.clip();
+  c.fillStyle = '#1b2a1f'; c.fillRect(0, 0, W, W);
+  const srcPerM = MAP_RES / CFG.WORLD_SIZE;
+  c.drawImage(mapBase, (ts.x - MAP_VIEW / 2 + MAP_HALF) * srcPerM, (ts.z - MAP_VIEW / 2 + MAP_HALF) * srcPerM, MAP_VIEW * srcPerM, MAP_VIEW * srcPerM, 0, 0, W, W);
+  // targets by zone
+  for (const tg of targets) {
+    const p = tg.type === 'drone' ? tg.group.position : tg.site;
+    const x = toX(p.x), y = toY(p.z);
+    if (x < -6 || y < -6 || x > W + 6 || y > W + 6) continue;
+    const up = tg.hittable();
+    c.globalAlpha = up ? 1 : 0.35;
+    c.fillStyle = ZONE_COL[tg.type === 'drone' ? 'sky' : tg.zone] || '#fff';
+    c.strokeStyle = 'rgba(0,0,0,0.7)'; c.lineWidth = 1;
+    c.beginPath();
+    if (tg.type === 'drone') { c.moveTo(x, y - 4.5); c.lineTo(x + 4.5, y); c.lineTo(x, y + 4.5); c.lineTo(x - 4.5, y); c.closePath(); }
+    else if (tg.type === 'barrels' || tg.type === 'moving' || tg.type === 'popup') c.rect(x - 3, y - 3, 6, 6);
+    else c.arc(x, y, tg.type === 'bigBoard' ? 3.6 : 2.8, 0, Math.PI * 2);
+    c.fill(); c.stroke();
+  }
+  c.globalAlpha = 1;
+  // crate (Free Drive)
+  if (game.mode === 'free') { c.fillStyle = '#7fd36b'; c.fillRect(toX(world.crate.x) - 3, toY(world.crate.z) - 3, 6, 6); }
+  // turret view cone
+  const ty = ts.yaw + turretState.yaw, tfx = Math.sin(ty), tfz = Math.cos(ty), cone = 14 * DEG, len = 70;
+  const g = c.createRadialGradient(W / 2, W / 2, 0, W / 2, W / 2, len);
+  g.addColorStop(0, 'rgba(242,179,61,0.55)'); g.addColorStop(1, 'rgba(242,179,61,0)');
+  c.fillStyle = g; c.beginPath(); c.moveTo(W / 2, W / 2);
+  const a0 = Math.atan2(tfz, tfx);
+  c.arc(W / 2, W / 2, len, a0 - cone, a0 + cone); c.closePath(); c.fill();
+  // tank arrow (hull heading)
+  c.translate(W / 2, W / 2); c.rotate(Math.atan2(Math.cos(ts.yaw), Math.sin(ts.yaw)) + Math.PI / 2);
+  c.fillStyle = '#ffffff'; c.strokeStyle = '#111'; c.lineWidth = 1.5;
+  c.beginPath(); c.moveTo(0, -8); c.lineTo(6, 6); c.lineTo(0, 3); c.lineTo(-6, 6); c.closePath(); c.fill(); c.stroke();
+  c.restore();
+  // north marker
+  c.fillStyle = '#ff8a6a'; c.font = '700 12px system-ui, sans-serif'; c.textAlign = 'center'; c.fillText('N', W / 2, 13);
+}
+
+// Readouts: speed + boost bar (bottom-left), gun elevation, low-ammo colour (bottom-right)
+const speedEl = document.getElementById('speedVal'), boostEl = document.getElementById('boostFill'), elevEl = document.getElementById('elevVal'), ammoBoxEl = document.getElementById('ammoBox');
+let lastSpeedTxt = '', lastElevTxt = '';
+function updateReadouts() {
+  const kmh = String(Math.round(Math.abs(ts.v) * 3.6));
+  if (kmh !== lastSpeedTxt) { speedEl.textContent = kmh; lastSpeedTxt = kmh; }
+  boostEl.style.transform = `scaleX(${clamp(ts.boost, 0, 1).toFixed(3)})`;
+  boostEl.classList.toggle('active', !!ts.boosting);
+  const el = turretState.pitch / DEG, et = (el >= 0 ? '+' : '−') + Math.abs(el).toFixed(1) + '°';
+  if (et !== lastElevTxt) { elevEl.textContent = et; lastElevTxt = et; }
+  ammoBoxEl.classList.toggle('low', !gun.unlimited && gun.ammo <= 3);
+}
+systems.push({ update(dt) { if (game.state !== 'playing' && game.state !== 'paused') return; drawCompass(); drawMinimap(dt); updateReadouts(); } });
+
+// ============================================================================
 // GAME FLOW — state machine: menu → playing ⇄ paused → results → menu (Part 11)
 // ============================================================================
 const MODES = { challenge: { time: 180 }, free: { time: 0 } };
@@ -3171,7 +3312,8 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
-  board, celebrate, showBoardScreen,
+  board, celebrate, showBoardScreen, bearingOf,
+
   startRound, endRound, pauseGame, resumeGame, goMenu, roundEndListeners, toast,
   targets, resetTargets, solveAim, applyDifficultyToTargets, round, resetScore, scoreListeners,
   // spawn a shell from `from` (default: 70 m in front of the target, towards the pad) aimed at a target's hit-part centre
