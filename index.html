@@ -55,7 +55,11 @@ import { Sky } from 'three/addons/objects/Sky.js';
 const CFG = {
   SEED: 7031,
   WORLD_SIZE: 2000,          // terrain is WORLD_SIZE x WORLD_SIZE metres, centred on 0,0
+  GRID_N: 512,               // heightmap cells per side (3.9 m spacing); the mesh uses the same grid
+  TERRAIN_CHUNKS: 4,         // terrain split into 4x4 meshes for frustum culling
   EDGE_RADIUS: 950,          // soft boundary
+  DEEP_WATER: 1.1,           // water deeper than this blocks the tank
+  WATER_DEPTH_AT_CENTRE: 8,  // lake depth (water level = lake bed at centre + this)
   SUN_ELEVATION: 31,
   SUN_AZIMUTH: -38,          // 0 = south (+z), negative = towards west
   GFX: {
@@ -84,6 +88,229 @@ function mulberry32(seed) {
   };
 }
 
+// Seeded 2D simplex noise, returns -1..1.
+function makeNoise2D(seed) {
+  const rand = mulberry32(seed);
+  const p = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) p[i] = i;
+  for (let i = 255; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); const t = p[i]; p[i] = p[j]; p[j] = t; }
+  const perm = new Uint8Array(512), pm12 = new Uint8Array(512);
+  for (let i = 0; i < 512; i++) { perm[i] = p[i & 255]; pm12[i] = perm[i] % 12; }
+  const g3 = [1,1, -1,1, 1,-1, -1,-1, 1,0, -1,0, 1,0, -1,0, 0,1, 0,-1, 0,1, 0,-1];
+  const F2 = 0.5 * (Math.sqrt(3) - 1), G2 = (3 - Math.sqrt(3)) / 6;
+  return function noise(xin, yin) {
+    let n0 = 0, n1 = 0, n2 = 0;
+    const s = (xin + yin) * F2, i = Math.floor(xin + s), j = Math.floor(yin + s);
+    const t = (i + j) * G2, x0 = xin - (i - t), y0 = yin - (j - t);
+    const i1 = x0 > y0 ? 1 : 0, j1 = 1 - i1;
+    const x1 = x0 - i1 + G2, y1 = y0 - j1 + G2, x2 = x0 - 1 + 2 * G2, y2 = y0 - 1 + 2 * G2;
+    const ii = i & 255, jj = j & 255;
+    let t0 = 0.5 - x0 * x0 - y0 * y0;
+    if (t0 >= 0) { const g = pm12[ii + perm[jj]] * 2; t0 *= t0; n0 = t0 * t0 * (g3[g] * x0 + g3[g + 1] * y0); }
+    let t1 = 0.5 - x1 * x1 - y1 * y1;
+    if (t1 >= 0) { const g = pm12[ii + i1 + perm[jj + j1]] * 2; t1 *= t1; n1 = t1 * t1 * (g3[g] * x1 + g3[g + 1] * y1); }
+    let t2 = 0.5 - x2 * x2 - y2 * y2;
+    if (t2 >= 0) { const g = pm12[ii + 1 + perm[jj + 1]] * 2; t2 *= t2; n2 = t2 * t2 * (g3[g] * x2 + g3[g + 1] * y2); }
+    return 70 * (n0 + n1 + n2);
+  };
+}
+
+// Catmull-Rom through control points, sampled roughly every `step` metres.
+function sampleCurve(pts, step) {
+  const out = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const n = Math.max(1, Math.ceil(Math.hypot(p2.x - p1.x, p2.z - p1.z) / step));
+    for (let k = 0; k < n; k++) {
+      const t = k / n, t2 = t * t, t3 = t2 * t;
+      const f = (a, b, c, d) => 0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+      out.push({ x: f(p0.x, p1.x, p2.x, p3.x), z: f(p0.z, p1.z, p2.z, p3.z) });
+    }
+  }
+  const last = pts[pts.length - 1];
+  out.push({ x: last.x, z: last.z });
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// RANGE LAYOUT — start pad, lake, dirt tracks and target sites.
+// Sites are placed by bearing (degrees clockwise from north = -z) and distance from the pad.
+// ---------------------------------------------------------------------------
+function buildLayout() {
+  const pad = { x: 0, z: 250, half: 17 };
+  const lake = { x: -560, z: -60, r: 180 };
+  const polar = (bearing, d) => ({ x: pad.x + d * Math.sin(bearing * DEG), z: pad.z - d * Math.cos(bearing * DEG) });
+  const sites = [];
+  const add = (type, zone, bearing, dist, extra) => {
+    const p = polar(bearing, dist);
+    sites.push(Object.assign({ id: sites.length, type, zone, bearing, dist, x: p.x, z: p.z }, extra || {}));
+  };
+  // Close zone (100–200 m): big static boards
+  [[-22, 112], [9, 138], [-7, 168], [24, 192]].forEach(([b, d]) => add('bigBoard', 'close', b, d));
+  // Mid zone (300–500 m): small boards, pop-ups, barrel stacks, drones overhead
+  [[-17, 326], [15, 388], [-31, 452], [5, 496]].forEach(([b, d]) => add('smallBoard', 'mid', b, d));
+  [[-8, 318], [22, 342], [-24, 378], [9, 424], [-12, 466], [27, 474]].forEach(([b, d]) => add('popup', 'mid', b, d));
+  [[-1, 360], [31, 410], [-19, 425]].forEach(([b, d]) => add('barrels', 'mid', b, d));
+  [[-9, 380, 42, 70], [16, 430, 62, 85], [2, 335, 34, 55], [-24, 470, 76, 75]].forEach(([b, d, h, r], k) =>
+    add('drone', 'sky', b, d, { height: h, loopR: r, phase: k * 1.7 }));
+  // Far zone (600–900 m): small boards on the hillside and moving targets on rails
+  [[-14, 618], [12, 688], [-27, 768], [22, 838], [3, 892]].forEach(([b, d]) => add('smallBoard', 'far', b, d));
+  [[-6, 652], [19, 752], [-17, 858]].forEach(([b, d]) => add('moving', 'far', b, d, { railLen: 32 }));
+
+  // Dirt tracks (control points in bearing/distance from the pad)
+  const mk = list => sampleCurve(list.map(([b, d]) => polar(b, d)), 2);
+  const tracks = [
+    { name: 'main', points: mk([[0, 18], [0, 60], [2, 160], [-2, 260], [1, 360], [3, 460], [0, 560], [-2, 660], [1, 760], [0, 860], [0, 925]]) },
+    { name: 'east', points: mk([[60, 18], [32, 60], [24, 160], [27, 300], [29, 420], [24, 560], [19, 700], [17, 790]]) },
+    { name: 'west', points: mk([[-60, 18], [-34, 60], [-27, 160], [-31, 280], [-29, 400], [-24, 520], [-23, 640], [-26, 760]]) },
+  ];
+  // Distance posts every 100 m (straight-line distance from the pad) beside the main track
+  const posts = [];
+  const main = tracks[0].points;
+  for (let m = 100; m <= 900; m += 100) {
+    for (let k = 1; k < main.length; k++) {
+      const d0 = Math.hypot(main[k - 1].x - pad.x, main[k - 1].z - pad.z), d1 = Math.hypot(main[k].x - pad.x, main[k].z - pad.z);
+      if (d0 < m && d1 >= m) {
+        const dx = main[k].x - main[k - 1].x, dz = main[k].z - main[k - 1].z, l = Math.hypot(dx, dz);
+        posts.push({ metres: m, x: main[k].x - dz / l * 5.5, z: main[k].z + dx / l * 5.5, yaw: Math.atan2(dx, dz) });
+        break;
+      }
+    }
+  }
+  const signs = [
+    { text: 'CLOSE ZONE', sub: '100 – 200 m', ...polar(-6, 92) },
+    { text: 'MID ZONE', sub: '300 – 500 m', ...polar(-4, 290) },
+    { text: 'FAR ZONE', sub: '600 – 900 m', ...polar(-4, 590) },
+  ];
+  return { pad, lake, sites, tracks, posts, signs, polar };
+}
+
+// ---------------------------------------------------------------------------
+// TERRAIN — layered noise heightmap (fBm + ridged), then features are flattened in.
+// ---------------------------------------------------------------------------
+function makeHeightFn(noise, L) {
+  const fbm = (x, z, oct) => { let a = 1, f = 1, s = 0, n = 0; for (let o = 0; o < oct; o++) { s += a * noise(x * f, z * f); n += a; a *= 0.5; f *= 2.03; } return s / n; };
+  const ridged = (x, z, oct) => { let a = 1, f = 1, s = 0, n = 0; for (let o = 0; o < oct; o++) { let v = 1 - Math.abs(noise(x * f + 31.7, z * f - 12.3)); v *= v; s += a * v; n += a; a *= 0.5; f *= 2.1; } return s / n; };
+  return function rawHeight(x, z) {
+    const bumps = fbm(x / 85 + 50, z / 85, 3);
+    let h = 28 + fbm(x / 520, z / 520, 5) * 24 + bumps * 1.8;                       // rolling hills
+    const flankX = Math.abs(x + 40 * noise(z / 300, 7.7));
+    h += smoothstep(230, 640, flankX) * (10 + 24 * ridged(x / 520, z / 520, 3));      // hills east & west
+    h += 44 * smoothstep(-300, -720, z);                                               // land rises to the north
+    const rz = -870 + 45 * noise(x / 350, 11.3);
+    h += 62 * Math.exp(-(((z - rz) / 130) ** 2)) * (0.6 + 0.4 * ridged(x / 300, z / 300, 3)); // ridge line
+    const vx = L.lake.x + 30 + 60 * Math.sin(z / 230);
+    h -= 26 * Math.exp(-(((x - vx) / 150) ** 2));                                       // western valley
+    const dl = Math.hypot(x - L.lake.x, z - L.lake.z) / L.lake.r;
+    const bowl = 6 + 8 * smoothstep(0.3, 0.92, dl) + 12 * smoothstep(0.92, 1.6, dl) + bumps * 1.5;
+    h = lerp(h, bowl, 1 - smoothstep(1.3, 2.1, dl));                                    // smooth lake basin
+    const ex = x / 390, ez = (z - 30) / 480;
+    const plain = 1 - smoothstep(0.55, 1.0, Math.sqrt(ex * ex + ez * ez));
+    h = lerp(h, 26 + fbm(x / 260, z / 260, 3) * 5 + bumps * 1.2, plain * 0.86);       // flat-ish central plain
+    const r = Math.hypot(x, z);
+    h += smoothstep(800, 1010, r) * (70 + 30 * fbm(x / 250, z / 250, 3));              // hills ring the range edge
+    return h;
+  };
+}
+
+function buildWorld(seed = CFG.SEED) {
+  const L = buildLayout();
+  const noise = makeNoise2D(seed);
+  const rawHeight = makeHeightFn(noise, L);
+  const N = CFG.GRID_N, size = CFG.WORLD_SIZE, half = size / 2, cell = size / N, S = N + 1;
+  const H = new Float32Array(S * S);
+  for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) H[j * S + i] = rawHeight(-half + i * cell, -half + j * cell);
+
+  // Exact height on the triangulated grid (each cell split along its (0,0)-(1,1) diagonal,
+  // matching the mesh) so the tank and the drawn ground agree exactly.
+  function heightAt(x, z) {
+    let fx = (x + half) / cell, fz = (z + half) / cell;
+    fx = clamp(fx, 0, N - 1e-6); fz = clamp(fz, 0, N - 1e-6);
+    const i = Math.floor(fx), j = Math.floor(fz), tx = fx - i, tz = fz - j, o = j * S + i;
+    const h00 = H[o], h10 = H[o + 1], h01 = H[o + S], h11 = H[o + S + 1];
+    return tx > tz ? h00 + (h10 - h00) * tx + (h11 - h10) * tz : h00 + (h11 - h01) * tx + (h01 - h00) * tz;
+  }
+  function forDisc(cx, cz, r, fn) {
+    const i0 = Math.max(0, Math.floor((cx - r + half) / cell)), i1 = Math.min(N, Math.ceil((cx + r + half) / cell));
+    const j0 = Math.max(0, Math.floor((cz - r + half) / cell)), j1 = Math.min(N, Math.ceil((cz + r + half) / cell));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) fn(j * S + i, -half + i * cell - cx, -half + j * cell - cz);
+  }
+  // Dirt tracks: ease the ground towards a smoothed height along each path.
+  const W = new Float32Array(S * S), T = new Float32Array(S * S);
+  for (const tr of L.tracks) {
+    const raw = tr.points.map(p => heightAt(p.x, p.z));
+    const sm = raw.map((_, k) => { let s = 0, n = 0; for (let m = -12; m <= 12; m++) { s += raw[clamp(k + m, 0, raw.length - 1)]; n++; } return s / n; });
+    tr.points.forEach((p, k) => {
+      forDisc(p.x, p.z, 11, (o, dx, dz) => {
+        const w = 1 - smoothstep(3.5, 11, Math.hypot(dx, dz));
+        if (w > W[o]) { W[o] = w; T[o] = sm[k]; }
+      });
+    });
+  }
+  for (let o = 0; o < S * S; o++) if (W[o] > 0) H[o] = lerp(H[o], T[o], W[o] * 0.8);
+  // Target sites get a small level patch; rails get a level strip.
+  const flatten = (cx, cz, rIn, rOut, h) => forDisc(cx, cz, rOut, (o, dx, dz) => { H[o] = lerp(H[o], h, 1 - smoothstep(rIn, rOut, Math.hypot(dx, dz))); });
+  for (const s of L.sites) {
+    if (s.type === 'drone') continue;
+    s.groundY = heightAt(s.x, s.z);
+    if (s.type === 'moving') {
+      const px = Math.cos(s.bearing * DEG), pz = Math.sin(s.bearing * DEG);  // perpendicular to line of sight
+      for (let k = -s.railLen / 2 - 3; k <= s.railLen / 2 + 3; k += 3) flatten(s.x + px * k, s.z + pz * k, 3, 10, s.groundY);
+    } else flatten(s.x, s.z, s.type === 'barrels' ? 6 : 4.5, 13, s.groundY);
+  }
+  // Start pad: level square plus a blend ring.
+  const pad = L.pad;
+  pad.y = heightAt(pad.x, pad.z);
+  forDisc(pad.x, pad.z, 70, (o, dx, dz) => {
+    const d = Math.max(Math.abs(dx), Math.abs(dz));
+    H[o] = lerp(H[o], pad.y - 0.05, 1 - smoothstep(pad.half + 3, 62, d));
+  });
+  for (const s of L.sites) if (s.type !== 'drone') s.groundY = heightAt(s.x, s.z);
+  for (const p of L.posts) p.y = heightAt(p.x, p.z);
+  for (const s of L.signs) s.y = heightAt(s.x, s.z);
+  for (const tr of L.tracks) for (const p of tr.points) p.y = heightAt(p.x, p.z);
+
+  // Normals / slope from the final heights.
+  function normalAt(x, z, out) {
+    const e = 1.0;
+    const nx = heightAt(x - e, z) - heightAt(x + e, z), nz = heightAt(x, z - e) - heightAt(x, z + e), ny = 2 * e;
+    const l = Math.hypot(nx, ny, nz);
+    out = out || { x: 0, y: 0, z: 0 };
+    out.x = nx / l; out.y = ny / l; out.z = nz / l;
+    return out;
+  }
+  const slopeDegAt = (x, z) => Math.acos(normalAt(x, z).y) / DEG;
+
+  // Lake: water level set from the lake bed at its centre.
+  const lake = L.lake;
+  const waterLevel = heightAt(lake.x, lake.z) + CFG.WATER_DEPTH_AT_CENTRE;
+  const waterR = lake.r * 1.45;
+  lake.level = waterLevel; lake.waterR = waterR;
+  function waterDepthAt(x, z) {
+    const dx = x - lake.x, dz = z - lake.z;
+    if (dx * dx + dz * dz > waterR * waterR) return -99;
+    return waterLevel - heightAt(x, z);
+  }
+
+  return { layout: L, pad, lake, sites: L.sites, tracks: L.tracks, posts: L.posts, signs: L.signs,
+    N, S, cell, half, size, H, noise, heightAt, normalAt, slopeDegAt, waterLevel, waterDepthAt };
+}
+
+// Soft world edge: beyond EDGE_RADIUS the position is eased back. Returns true when at the edge.
+function applyWorldEdge(s) {
+  const r = Math.hypot(s.x, s.z);
+  if (r <= CFG.EDGE_RADIUS) return false;
+  const nx = s.x / r, nz = s.z / r;
+  const target = CFG.EDGE_RADIUS + (r - CFG.EDGE_RADIUS) * 0.5;      // ease halfway back each step
+  s.x = nx * target; s.z = nz * target;
+  if (s.vx !== undefined) {                                           // kill outward velocity
+    const out = s.vx * nx + s.vz * nz;
+    if (out > 0) { s.vx -= out * nx; s.vz -= out * nz; }
+  }
+  return true;
+}
+
+const __core = { CFG, clamp, lerp, smoothstep, DEG, wrapAngle, mulberry32, makeNoise2D, sampleCurve, buildLayout, buildWorld, applyWorldEdge };
 /* @core-end */
 
 // ============================================================================
@@ -95,6 +322,8 @@ function loadJSON(key) { try { const s = localStorage.getItem(key); return s ? J
 function saveJSON(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); return true; } catch (e) { return false; } }
 function saveSettings() { saveJSON(SETTINGS_KEY, settings); }
 
+const systems = [];           // { update(dt, t) } run every frame, in registration order
+
 // ============================================================================
 // RENDERER, SCENE, CAMERA
 // ============================================================================
@@ -102,7 +331,7 @@ const viewEl = document.getElementById('view');
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.62;
+renderer.toneMappingExposure = 0.55;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 viewEl.appendChild(renderer.domElement);
@@ -208,19 +437,200 @@ document.getElementById('gfxBtn').addEventListener('click', () => {
 });
 document.getElementById('gfxBtn').textContent = 'Graphics: ' + (settings.graphics === 'high' ? 'High' : 'Low');
 
-// Placeholder ground for Part 1 (replaced by the terrain in Part 2).
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x5d7a3a, roughness: 0.95 }));
-ground.receiveShadow = true;
-scene.add(ground);
-const probe = new THREE.Mesh(new THREE.BoxGeometry(6, 2.5, 3.5), new THREE.MeshStandardMaterial({ color: 0x556b2f, roughness: 0.7 }));
-probe.position.set(0, 1.25, 250); probe.castShadow = true;
-scene.add(probe);
-shadowFocus.set(0, 0, 250);
+// ============================================================================
+// CANVAS TEXTURE HELPERS
+// ============================================================================
+// Tileable value noise (sum of octaves on wrapping grids), values 0..1.
+function periodicNoise(size, octaves, seed) {
+  const rand = mulberry32(seed), out = new Float32Array(size * size);
+  let total = 0;
+  for (const [cells, amp] of octaves) {
+    total += amp;
+    const g = new Float32Array(cells * cells); for (let i = 0; i < g.length; i++) g[i] = rand();
+    const at = (i, j) => g[(((j % cells) + cells) % cells) * cells + (((i % cells) + cells) % cells)];
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      const fx = x / size * cells, fy = y / size * cells, x0 = Math.floor(fx), y0 = Math.floor(fy);
+      let tx = fx - x0, ty = fy - y0; tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+      out[y * size + x] += amp * lerp(lerp(at(x0, y0), at(x0 + 1, y0), tx), lerp(at(x0, y0 + 1), at(x0 + 1, y0 + 1), tx), ty);
+    }
+  }
+  for (let i = 0; i < out.length; i++) out[i] /= total;
+  return out;
+}
+function canvasTexture(canvas, { repeat = true, srgb = false } = {}) {
+  const t = new THREE.CanvasTexture(canvas);
+  if (repeat) t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return t;
+}
+function makeCanvas(w, h = w) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+
+// ============================================================================
+// WORLD + TERRAIN (Part 2)
+// ============================================================================
+const loadMsg = document.getElementById('loadMsg');
+const nextPaint = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+loadMsg.textContent = 'Shaping the terrain…';
+await nextPaint();
+const world = buildWorld();
+const heightAt = world.heightAt;
+
+// Close-range detail texture (tileable noise) — breaks up the vertex colours up close.
+const detailTex = (() => {
+  const S = 256, v = periodicNoise(S, [[8, 0.35], [16, 0.25], [32, 0.2], [64, 0.12], [128, 0.08]], 99);
+  const c = makeCanvas(S), ctx = c.getContext('2d'), img = ctx.createImageData(S, S);
+  for (let i = 0; i < S * S; i++) { const b = clamp(v[i] * 255, 0, 255); img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = 255; }
+  ctx.putImageData(img, 0, 0);
+  return canvasTexture(c);
+})();
+
+// Track mask: red = worn dirt, green = grassy centre strip. Painted with canvas strokes.
+const TRACK_TEX = 2048;
+const trackTex = (() => {
+  const c = makeCanvas(TRACK_TEX), ctx = c.getContext('2d'), k = TRACK_TEX / world.size;
+  const P = p => [(p.x + world.half) * k, (p.z + world.half) * k];
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, TRACK_TEX, TRACK_TEX);
+  ctx.lineCap = ctx.lineJoin = 'round';
+  const stroke = (pts, width, style, blur) => {
+    ctx.filter = blur ? `blur(${blur}px)` : 'none';
+    ctx.strokeStyle = style; ctx.lineWidth = width * k; ctx.beginPath();
+    pts.forEach((p, i) => { const [x, y] = P(p); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke();
+  };
+  ctx.globalCompositeOperation = 'lighter';
+  for (const tr of world.tracks) { stroke(tr.points, 6.5, 'rgb(150,0,0)', 2); stroke(tr.points, 4.6, 'rgb(105,0,0)', 1); stroke(tr.points, 1.2, 'rgb(0,200,0)', 1); }
+  for (const s of world.sites) if (s.type !== 'drone') {           // trampled ground around each target
+    ctx.filter = 'blur(3px)'; ctx.fillStyle = 'rgb(120,0,0)'; ctx.beginPath(); const [x, y] = P(s); ctx.arc(x, y, (s.type === 'moving' ? 6 : 7) * k, 0, 7); ctx.fill();
+  }
+  ctx.filter = 'none';
+  const t = canvasTexture(c, { repeat: false });
+  t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter;
+  return t;
+})();
+
+const terrainUniforms = {
+  detailMap: { value: detailTex }, trackMap: { value: trackTex },
+  worldHalf: { value: world.half }, worldSize: { value: world.size },
+};
+const terrainMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.97, metalness: 0 });
+terrainMat.onBeforeCompile = sh => {
+  Object.assign(sh.uniforms, terrainUniforms);
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;')
+    .replace('#include <project_vertex>', '#include <project_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;\nuniform sampler2D detailMap, trackMap;\nuniform float worldHalf, worldSize;')
+    .replace('#include <color_fragment>', `#include <color_fragment>
+      float camDist = length(vWPos - cameraPosition);
+      float d1 = texture2D(detailMap, vWPos.xz / 6.5).r;
+      float d2 = texture2D(detailMap, vWPos.xz / 41.0 + 0.37).r;
+      float d3 = texture2D(detailMap, vWPos.xz / 1.7).r;
+      float nearF = 1.0 - smoothstep(25.0, 260.0, camDist);
+      vec4 tm = texture2D(trackMap, (vWPos.xz + worldHalf) / worldSize);
+      float worn = smoothstep(0.12, 0.55, tm.r + (d1 - 0.5) * 0.45);
+      vec3 dirt = vec3(0.21, 0.15, 0.095) * (0.8 + 0.4 * d2);
+      diffuseColor.rgb = mix(diffuseColor.rgb, dirt, worn * 0.92);
+      diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.85, 1.12, 0.8), tm.g * worn);
+      float detail = mix(1.0, 0.62 + 0.55 * d1 + 0.25 * (d3 - 0.5), nearF);
+      diffuseColor.rgb *= detail * (0.88 + 0.24 * d2);`);
+};
+
+// Vertex colours by height, slope and water.
+function terrainColour(x, z, h, ny, out) {
+  const nz = world.noise;
+  const n1 = nz(x / 60, z / 60) * 0.5 + 0.5, n2 = nz(x / 17 + 9, z / 17 - 3) * 0.5 + 0.5, n3 = nz(x / 240 - 4, z / 240 + 8) * 0.5 + 0.5;
+  out.copy(PAL.grassA).lerp(PAL.grassB, n1);
+  out.lerp(PAL.dry, smoothstep(0.45, 0.85, n3 * 0.75 + (h - 30) / 140 + n2 * 0.25) * 0.85);
+  const slope = Math.acos(clamp(ny, -1, 1)) / DEG;
+  out.lerp(PAL.dirt, smoothstep(13, 24, slope) * (0.45 + 0.4 * n2));
+  _c.copy(PAL.rockA).lerp(PAL.rockB, n1);
+  out.lerp(_c, smoothstep(27, 35, slope + (n2 - 0.5) * 7));
+  const wd = world.waterDepthAt(x, z);
+  if (wd > -1.4) { out.lerp(PAL.sand, smoothstep(-1.4, -0.3, wd)); if (wd > 0) out.lerp(PAL.mud, smoothstep(0, 2.5, wd)); }
+  return out.multiplyScalar(0.9 + n2 * 0.2);
+}
+const PAL = {
+  grassA: new THREE.Color(0x56702f), grassB: new THREE.Color(0x6b8240), dry: new THREE.Color(0x9c9256),
+  dirt: new THREE.Color(0x806a4b), rockA: new THREE.Color(0x6a655c), rockB: new THREE.Color(0x4e4b46),
+  sand: new THREE.Color(0xbfae86), mud: new THREE.Color(0x4f4a36),
+};
+const _c = new THREE.Color();
+
+const terrainGroup = new THREE.Group();
+scene.add(terrainGroup);
+(function buildTerrainMeshes() {
+  const { N, S, cell, half, H } = world, C = CFG.TERRAIN_CHUNKS, n = N / C, vs = n + 1;
+  const col = new THREE.Color();
+  for (let cz = 0; cz < C; cz++) for (let cx = 0; cx < C; cx++) {
+    const pos = new Float32Array(vs * vs * 3), nor = new Float32Array(vs * vs * 3), clr = new Float32Array(vs * vs * 3);
+    for (let b = 0; b < vs; b++) for (let a = 0; a < vs; a++) {
+      const i = cx * n + a, j = cz * n + b, k = (b * vs + a) * 3;
+      const x = -half + i * cell, z = -half + j * cell, h = H[j * S + i];
+      pos[k] = x; pos[k + 1] = h; pos[k + 2] = z;
+      const hl = H[j * S + Math.max(0, i - 1)], hr = H[j * S + Math.min(N, i + 1)];
+      const hu = H[Math.max(0, j - 1) * S + i], hd = H[Math.min(N, j + 1) * S + i];
+      let nx = hl - hr, ny = 2 * cell, nzv = hu - hd; const l = Math.hypot(nx, ny, nzv);
+      nor[k] = nx / l; nor[k + 1] = ny / l; nor[k + 2] = nzv / l;
+      terrainColour(x, z, h, ny / l, col);
+      clr[k] = col.r; clr[k + 1] = col.g; clr[k + 2] = col.b;
+    }
+    const idx = new Uint16Array(n * n * 6); let q = 0;
+    for (let b = 0; b < n; b++) for (let a = 0; a < n; a++) {
+      const A = b * vs + a, B = A + 1, D = A + vs, Cc = D + 1;
+      idx[q++] = A; idx[q++] = Cc; idx[q++] = B;       // matches heightAt's diagonal split
+      idx[q++] = A; idx[q++] = D; idx[q++] = Cc;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(clr, 3));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeBoundingSphere(); g.computeBoundingBox();
+    const m = new THREE.Mesh(g, terrainMat);
+    m.receiveShadow = true;
+    m.matrixAutoUpdate = false;
+    terrainGroup.add(m);
+  }
+})();
+
+// ----- Water: reflective (sky environment) with two scrolling normal layers -----
+const waterNormalTex = (() => {
+  const S = 256, v = periodicNoise(S, [[6, 0.4], [12, 0.3], [24, 0.2], [48, 0.1]], 1234);
+  const c = makeCanvas(S), ctx = c.getContext('2d'), img = ctx.createImageData(S, S);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const hx = v[y * S + ((x + 1) % S)] - v[y * S + ((x - 1 + S) % S)], hy = v[((y + 1) % S) * S + x] - v[((y - 1 + S) % S) * S + x];
+    let nx = -hx * 6, ny = -hy * 6, nz = 1; const l = Math.hypot(nx, ny, nz);
+    const o = (y * S + x) * 4; img.data[o] = (nx / l * 0.5 + 0.5) * 255; img.data[o + 1] = (ny / l * 0.5 + 0.5) * 255; img.data[o + 2] = (nz / l * 0.5 + 0.5) * 255; img.data[o + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const t = canvasTexture(c); t.repeat.set(11, 11); return t;
+})();
+const waterUniforms = { uTime: { value: 0 } };
+const waterMat = new THREE.MeshStandardMaterial({
+  color: 0x24464f, roughness: 0.06, metalness: 0.0, transparent: true, opacity: 0.9,
+  normalMap: waterNormalTex, normalScale: new THREE.Vector2(0.2, 0.2), envMapIntensity: 1.2,
+});
+waterMat.onBeforeCompile = sh => {
+  sh.uniforms.uTime = waterUniforms.uTime;
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', '#include <common>\nuniform float uTime;')
+    .replace('texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0',
+      '(texture2D( normalMap, vNormalMapUv + vec2(uTime * 0.006, uTime * 0.004) ).xyz + texture2D( normalMap, vNormalMapUv * 1.63 + vec2(-uTime * 0.005, uTime * 0.007) ).xyz) - 1.0');
+};
+const water = new THREE.Mesh(new THREE.CircleGeometry(world.lake.waterR, 96).rotateX(-Math.PI / 2), waterMat);
+water.position.set(world.lake.x, world.waterLevel, world.lake.z);
+water.receiveShadow = true;
+scene.add(water);
+
+systems.push({ update(dt, t) { waterUniforms.uTime.value = t; } });
+
+shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
+camera.position.set(world.pad.x + 6, world.pad.y + 14, world.pad.z + 40);
+camera.lookAt(world.pad.x, world.pad.y + 8, world.pad.z - 300);
 
 // ============================================================================
 // MAIN LOOP
 // ============================================================================
-const systems = [];           // { update(dt, t) } run every frame in order
 let lastT = performance.now(), simTime = 0;
 const frameStats = { frames: 0, acc: 0, worst: 0 };
 function frame(now) {
@@ -242,7 +652,7 @@ document.getElementById('loading').classList.add('gone');
 // ============================================================================
 window.__IR = {
   ready: true,
-  THREE, scene, camera, renderer, settings, applyGraphics, frameStats,
+  THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world,
   glInfo() {
     const gl = renderer.getContext();
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
