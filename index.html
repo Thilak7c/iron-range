@@ -30,6 +30,8 @@
   #devbar { position: fixed; left: 12px; bottom: 12px; z-index: 5; display: flex; gap: 8px; }
   button { font: 600 14px var(--sans); color: var(--ink); background: var(--hud-strong); border: 1px solid var(--line); border-radius: 6px; padding: 8px 14px; cursor: pointer; }
   button:hover { border-color: var(--accent); }
+  .toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 6; padding: 10px 22px; border-radius: 8px;
+    background: var(--hud-strong); border: 1px solid var(--accent); color: var(--accent); font: 700 18px var(--sans); letter-spacing: .08em; pointer-events: none; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -41,6 +43,7 @@
 <body>
 <div id="view"></div>
 <div id="loading"><div><div class="t">IRON RANGE</div><div class="s" id="loadMsg">Building the range…</div></div></div>
+<div id="edgeMsg" class="toast hidden">Edge of the range</div>
 <div id="devbar"><button id="gfxBtn">Graphics: High</button></div>
 
 <script type="module">
@@ -66,6 +69,25 @@ const CFG = {
   GFX: {
     high: { pixelRatioMax: 1.25, far: 2600, fogNear: 260, fogFar: 2300, shadowVegetation: true },
     low:  { pixelRatioMax: 1.0,  far: 1500, fogNear: 160, fogFar: 1350, shadowVegetation: false },
+  },
+  TANK: {
+    MAX_FWD: 45 / 3.6,       // top speed forward (m/s)
+    MAX_REV: 15 / 3.6,       // top speed in reverse
+    BOOST_MAX: 58 / 3.6,     // top speed while boosting
+    ACCEL: 2.6, BOOST_ACCEL: 4.0, REV_ACCEL: 1.8,
+    COAST_DECEL: 1.4, BRAKE_DECEL: 7.5,
+    PIVOT_RATE: 38,          // deg/s turning on the spot
+    TURN_RATE: 26,           // deg/s turning at top speed
+    YAW_RESPONSE: 5,         // how quickly the hull reaches its turn rate
+    GRIP: 4.2,               // how quickly velocity lines up with the hull (lower = more skid)
+    MAX_SLOPE: 30,           // steepest climbable slope (deg)
+    UPHILL_SLOW: 0.6,        // fraction of top speed lost at the max slope
+    SHALLOW_SLOW: 0.5,       // speed factor in shallow water
+    BOOST_DRAIN: 0.22, BOOST_REFILL: 0.08,  // boost bar per second
+    HALF_LEN: 3.55, HALF_WID: 1.75,         // collision box
+    CONTACT_X: 1.45, CONTACT_Z: 2.75,       // the 4 ground samples under the tracks
+    GAUGE: 2.9,              // track centre-to-centre
+    SUSPENSION: 45,          // ground-following stiffness (1/s)
   },
 };
 
@@ -195,7 +217,7 @@ function buildLayout() {
 // ---------------------------------------------------------------------------
 function makeHeightFn(noise, L) {
   const fbm = (x, z, oct) => { let a = 1, f = 1, s = 0, n = 0; for (let o = 0; o < oct; o++) { s += a * noise(x * f, z * f); n += a; a *= 0.5; f *= 2.03; } return s / n; };
-  const ridged = (x, z, oct) => { let a = 1, f = 1, s = 0, n = 0; for (let o = 0; o < oct; o++) { let v = 1 - Math.abs(noise(x * f + 31.7, z * f - 12.3)); v *= v; s += a * v; n += a; a *= 0.5; f *= 2.1; } return s / n; };
+  const ridged = (x, z, oct) => { let a = 1, f = 1, s = 0, n = 0; for (let o = 0; o < oct; o++) { const nv = noise(x * f + 31.7, z * f - 12.3); let v = 1 - Math.sqrt(nv * nv + 0.01); v *= v; s += a * v; n += a; a *= 0.5; f *= 2.1; } return s / n; };
   return function rawHeight(x, z) {
     const bumps = fbm(x / 85 + 50, z / 85, 3);
     let h = 28 + fbm(x / 520, z / 520, 5) * 24 + bumps * 1.8;                       // rolling hills
@@ -246,13 +268,13 @@ function buildWorld(seed = CFG.SEED) {
     const raw = tr.points.map(p => heightAt(p.x, p.z));
     const sm = raw.map((_, k) => { let s = 0, n = 0; for (let m = -12; m <= 12; m++) { s += raw[clamp(k + m, 0, raw.length - 1)]; n++; } return s / n; });
     tr.points.forEach((p, k) => {
-      forDisc(p.x, p.z, 11, (o, dx, dz) => {
-        const w = 1 - smoothstep(3.5, 11, Math.hypot(dx, dz));
+      forDisc(p.x, p.z, 17, (o, dx, dz) => {
+        const w = 1 - smoothstep(3, 17, Math.hypot(dx, dz));
         if (w > W[o]) { W[o] = w; T[o] = sm[k]; }
       });
     });
   }
-  for (let o = 0; o < S * S; o++) if (W[o] > 0) H[o] = lerp(H[o], T[o], W[o] * 0.8);
+  for (let o = 0; o < S * S; o++) if (W[o] > 0) H[o] = lerp(H[o], T[o], W[o] * 0.75);
   // Target sites get a small level patch; rails get a level strip.
   const flatten = (cx, cz, rIn, rOut, h) => forDisc(cx, cz, rOut, (o, dx, dz) => { H[o] = lerp(H[o], h, 1 - smoothstep(rIn, rOut, Math.hypot(dx, dz))); });
   for (const s of L.sites) {
@@ -260,8 +282,17 @@ function buildWorld(seed = CFG.SEED) {
     s.groundY = heightAt(s.x, s.z);
     if (s.type === 'moving') {
       const px = Math.cos(s.bearing * DEG), pz = Math.sin(s.bearing * DEG);  // perpendicular to line of sight
-      for (let k = -s.railLen / 2 - 3; k <= s.railLen / 2 + 3; k += 3) flatten(s.x + px * k, s.z + pz * k, 3, 10, s.groundY);
-    } else flatten(s.x, s.z, s.type === 'barrels' ? 6 : 4.5, 13, s.groundY);
+      for (let k = -s.railLen / 2 - 3; k <= s.railLen / 2 + 3; k += 3) flatten(s.x + px * k, s.z + pz * k, 3, 16, s.groundY);
+    } else flatten(s.x, s.z, s.type === 'barrels' ? 6 : 4.5, 18, s.groundY);
+  }
+  // Two light blur passes (1-2-1 kernel) soften creases left by the flattening and the noise,
+  // so the hull can follow the ground closely everywhere.
+  {
+    const tmp = new Float32Array(S * S);
+    for (let pass = 0; pass < 2; pass++) {
+      for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) { const o = j * S + i; tmp[o] = (H[j * S + Math.max(0, i - 1)] + 2 * H[o] + H[j * S + Math.min(N, i + 1)]) / 4; }
+      for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) { const o = j * S + i; H[o] = (tmp[Math.max(0, j - 1) * S + i] + 2 * tmp[o] + tmp[Math.min(N, j + 1) * S + i]) / 4; }
+    }
   }
   // Start pad: level square plus a blend ring.
   const pad = L.pad;
@@ -432,7 +463,139 @@ function applyWorldEdge(s) {
   return true;
 }
 
-const __core = { CFG, clamp, lerp, smoothstep, DEG, wrapAngle, mulberry32, makeNoise2D, sampleCurve, buildLayout, buildWorld, applyWorldEdge, segDist, makeColliderGrid };
+// ---------------------------------------------------------------------------
+// TANK PHYSICS — hull driving, ground following, slope / water / edge limits, collisions.
+// State is a plain object; the 3D model just copies x, y, z, yaw, pitch, roll from it.
+// ---------------------------------------------------------------------------
+const approach = (v, target, step) => v < target ? Math.min(target, v + step) : Math.max(target, v - step);
+
+function createTankState(world, x, z, yaw) {
+  const s = { x, z, yaw, y: 0, pitch: 0, roll: 0, v: 0, vx: 0, vz: 0, yawRate: 0, accel: 0,
+    boost: 1, boosting: false, atEdge: false, blocked: null, collided: false, inWater: 0, slopeDeg: 0,
+    leftSpeed: 0, rightSpeed: 0, contacts: [0, 0, 0, 0] };
+  settleTank(s, world, 1);
+  return s;
+}
+// Ground height at the 4 contact points: front-left, front-right, rear-left, rear-right.
+function tankContactHeights(s, world, out) {
+  const T = CFG.TANK, fx = Math.sin(s.yaw), fz = Math.cos(s.yaw), lx = fz, lz = -fx;
+  const P = [[T.CONTACT_X, T.CONTACT_Z], [-T.CONTACT_X, T.CONTACT_Z], [T.CONTACT_X, -T.CONTACT_Z], [-T.CONTACT_X, -T.CONTACT_Z]];
+  for (let k = 0; k < 4; k++) { const [a, b] = P[k]; out[k] = world.groundAt(s.x + lx * a + fx * b, s.z + lz * a + fz * b); }
+  return out;
+}
+// Height of the hull's ground plane at a horizontal offset (a = to the left, b = forward) from
+// the hull centre. Exact for the model's Euler order (yaw, then pitch, then roll).
+function tankPlaneY(s, a, b) { return s.y + a * Math.tan(s.roll) / Math.cos(s.pitch) + b * Math.tan(s.pitch); }
+// Fit the hull to the 4 track contacts: plane through their average, slopes from the
+// front/rear and left/right differences. A 5th sample under the centre lifts the hull a
+// little over crests so it rides over them instead of sinking in.
+function settleTank(s, world, k) {
+  const T = CFG.TANK, h = tankContactHeights(s, world, s.contacts);
+  const avg = (h[0] + h[1] + h[2] + h[3]) / 4;
+  const centre = world.groundAt(s.x, s.z);
+  const ty = centre > avg ? avg + (centre - avg) * 0.5 : avg;
+  const gb = ((h[0] + h[1]) - (h[2] + h[3])) / (4 * T.CONTACT_Z);   // forward slope (rise per metre)
+  const ga = ((h[0] + h[2]) - (h[1] + h[3])) / (4 * T.CONTACT_X);   // sideways slope
+  const tp = Math.atan(gb), tr = Math.asin(ga / Math.sqrt(1 + ga * ga + gb * gb));
+  s.y += (ty - s.y) * k; s.pitch += (tp - s.pitch) * k; s.roll += (tr - s.roll) * k;
+}
+
+const _hits = [];
+function stepTank(s, inp, dt, world) {
+  const T = CFG.TANK;
+  let fx = Math.sin(s.yaw), fz = Math.cos(s.yaw);
+  // Boost bar
+  s.boosting = !!inp.boost && inp.throttle > 0 && s.boost > 0.02;
+  s.boost = clamp(s.boost + (s.boosting ? -T.BOOST_DRAIN : T.BOOST_REFILL) * dt, 0, 1);
+  // Slope along the hull (positive = nose up) and water
+  const grade = (world.groundAt(s.x + fx * 2.8, s.z + fz * 2.8) - world.groundAt(s.x - fx * 2.8, s.z - fz * 2.8)) / 5.6;
+  s.slopeDeg = Math.atan(grade) / DEG;
+  const depth = world.waterDepthAt(s.x, s.z);
+  s.inWater = depth > 0 ? depth : 0;
+  let maxF = s.boosting ? T.BOOST_MAX : T.MAX_FWD, maxR = T.MAX_REV;
+  const upF = clamp(s.slopeDeg / T.MAX_SLOPE, 0, 1), upR = clamp(-s.slopeDeg / T.MAX_SLOPE, 0, 1);
+  maxF *= 1 - T.UPHILL_SLOW * upF; maxR *= 1 - T.UPHILL_SLOW * upR;
+  if (depth > 0) { maxF *= T.SHALLOW_SLOW; maxR *= T.SHALLOW_SLOW; }
+  // Track speed: accelerate, reverse, coast, brake (never an instant stop)
+  const v0 = s.v, thr = inp.throttle;
+  let v = s.v;
+  if (inp.brake) v = approach(v, 0, T.BRAKE_DECEL * dt);
+  else if (thr > 0) {
+    if (v < 0) v = approach(v, 0, T.BRAKE_DECEL * 0.8 * dt);
+    else if (v < maxF) v = Math.min(maxF, v + (s.boosting ? T.BOOST_ACCEL : T.ACCEL) * thr * dt * (1 - 0.5 * upF));
+    else v = approach(v, maxF, T.COAST_DECEL * 2 * dt);
+  } else if (thr < 0) {
+    if (v > 0) v = approach(v, 0, T.BRAKE_DECEL * 0.8 * dt);
+    else if (v > -maxR) v = Math.max(-maxR, v + T.REV_ACCEL * thr * dt * (1 - 0.5 * upR));
+    else v = approach(v, -maxR, T.COAST_DECEL * 2 * dt);
+  } else v = approach(v, 0, T.COAST_DECEL * dt);
+  if (thr !== 0) v -= 9.81 * Math.sin(Math.atan(grade)) * 0.18 * dt;   // gravity while driving on slopes
+  // Steering: pivot on the spot when (nearly) stopped, gentler at speed
+  const sp = clamp(Math.abs(v) / T.MAX_FWD, 0, 1);
+  const rate = (Math.abs(v) < 1 ? T.PIVOT_RATE : lerp(T.PIVOT_RATE, T.TURN_RATE, sp)) * DEG;
+  s.yawRate = approach(s.yawRate, inp.steer * rate, T.YAW_RESPONSE * rate * dt);
+  s.yaw = wrapAngle(s.yaw + s.yawRate * dt);
+  fx = Math.sin(s.yaw); fz = Math.cos(s.yaw);
+  // Velocity follows the hull with limited grip: a light skid in fast turns
+  const grip = T.GRIP * (1 - 0.55 * sp * Math.abs(inp.steer));
+  const kg = 1 - Math.exp(-grip * dt);
+  s.vx += (fx * v - s.vx) * kg; s.vz += (fz * v - s.vz) * kg;
+  let nx = s.x + s.vx * dt, nz = s.z + s.vz * dt;
+  // Too steep or too deep ahead? Then don't move that way.
+  s.blocked = null;
+  const spd = Math.hypot(s.vx, s.vz);
+  if (spd > 0.02) {
+    const mx = s.vx / spd, mz = s.vz / spd;
+    const ax = nx + mx * 3.2, az = nz + mz * 3.2;
+    const climb = (world.groundAt(ax, az) - world.groundAt(nx, nz)) / 3.2;
+    if (climb > Math.tan(T.MAX_SLOPE * DEG)) s.blocked = 'slope';
+    else if (world.waterDepthAt(ax, az) > CFG.DEEP_WATER) s.blocked = 'water';
+    if (s.blocked) {
+      nx = s.x; nz = s.z;
+      s.vx *= 0.5; s.vz *= 0.5;
+      v *= Math.exp(-10 * dt);
+    }
+  }
+  // Collisions: oriented box (the hull) against circle colliders; push out and slide along.
+  s.collided = false;
+  world.colliders.query(nx, nz, T.HALF_LEN + 5, _hits);
+  for (let it = 0; it < 2; it++) for (const c of _hits) {
+    if (c.disabled) continue;
+    const dx = c.x - nx, dz = c.z - nz;
+    const lz = dx * fx + dz * fz, lx = dx * fz - dz * fx;
+    const cx = clamp(lx, -T.HALF_WID, T.HALF_WID), cz = clamp(lz, -T.HALF_LEN, T.HALF_LEN);
+    const ddx = lx - cx, ddz = lz - cz, d = Math.hypot(ddx, ddz);
+    if (d >= c.r) continue;
+    let nlx, nlz, pen;
+    if (d > 1e-4) { nlx = ddx / d; nlz = ddz / d; pen = c.r - d; }
+    else {
+      const px = T.HALF_WID - Math.abs(lx), pz = T.HALF_LEN - Math.abs(lz);
+      if (px < pz) { nlx = Math.sign(lx) || 1; nlz = 0; pen = px + c.r; } else { nlx = 0; nlz = Math.sign(lz) || 1; pen = pz + c.r; }
+    }
+    const wnx = nlx * fz + nlz * fx, wnz = -nlx * fx + nlz * fz;   // world direction tank -> obstacle
+    nx -= wnx * pen; nz -= wnz * pen;
+    const into = s.vx * wnx + s.vz * wnz;
+    if (into > 0) { s.vx -= into * wnx; s.vz -= into * wnz; }
+    s.collided = true;
+  }
+  if (s.collided) {
+    const along = s.vx * fx + s.vz * fz;
+    if (v > 0 && along < v) v = Math.max(along, v - T.BRAKE_DECEL * dt * 2);
+    if (v < 0 && along > v) v = Math.min(along, v + T.BRAKE_DECEL * dt * 2);
+  }
+  s.x = nx; s.z = nz;
+  s.atEdge = applyWorldEdge(s);
+  if (s.atEdge) { const out = (s.x * fx + s.z * fz) / Math.hypot(s.x, s.z); if (out * v > 0) v *= Math.exp(-6 * dt); }
+  settleTank(s, world, 1 - Math.exp(-T.SUSPENSION * dt));
+  s.v = v;
+  s.accel = dt > 0 ? (v - v0) / dt : 0;
+  s.leftSpeed = v - s.yawRate * T.GAUGE / 2;
+  s.rightSpeed = v + s.yawRate * T.GAUGE / 2;
+  return s;
+}
+
+const __core = { CFG, clamp, lerp, smoothstep, DEG, wrapAngle, mulberry32, makeNoise2D, sampleCurve, buildLayout, buildWorld, applyWorldEdge, segDist, makeColliderGrid,
+  approach, createTankState, tankContactHeights, tankPlaneY, settleTank, stepTank };
 /* @core-end */
 
 // ============================================================================
@@ -1241,7 +1404,7 @@ function createTankModel() {
     });
     sd.mesh.instanceMatrix.needsUpdate = true;
     sd.sprocket.rotation.x = sd.angle * D.wheelR / D.sprocket.r;
-    sd.tex.offset.x = -sd.scroll / 0.55;
+    sd.tex.offset.x = sd.scroll / 0.55;
   }
   sides.forEach(setWheelSpin);
 
@@ -1301,9 +1464,269 @@ scene.add(tank.root);
 tank.root.position.set(world.pad.x, world.pad.y, world.pad.z);
 tank.root.rotation.y = Math.PI;                       // facing north (towards the targets)
 
+// ============================================================================
+// GAME STATE (expanded into the full state machine in Part 11)
+// ============================================================================
+const game = { state: 'playing' };
+const isPlaying = () => game.state === 'playing';
+
+// ============================================================================
+// INPUT (keyboard)
+// ============================================================================
+const keys = new Set();
+const KEYMAP = {
+  forward: ['KeyW', 'ArrowUp'], back: ['KeyS', 'ArrowDown'], left: ['KeyA', 'ArrowLeft'], right: ['KeyD', 'ArrowRight'],
+  boost: ['ShiftLeft', 'ShiftRight'], brake: ['Space'], turretL: ['KeyQ'], turretR: ['KeyE'], gunUp: ['KeyR'], gunDown: ['KeyF'],
+};
+const held = name => KEYMAP[name].some(k => keys.has(k));
+const keyHandlers = [];                 // (code, event) => {} for one-shot keys (camera, menus…)
+window.addEventListener('keydown', e => {
+  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(e.code)) e.preventDefault();
+  if (!e.repeat) for (const h of keyHandlers) h(e.code, e);
+  keys.add(e.code);
+});
+window.addEventListener('keyup', e => keys.delete(e.code));
+window.addEventListener('blur', () => keys.clear());
+const driveInput = { throttle: 0, steer: 0, boost: false, brake: false };
+function readDriveInput() {
+  if (window.__IR && window.__IR.autoDrive) return Object.assign(driveInput, window.__IR.autoDrive);
+  const on = isPlaying();
+  driveInput.throttle = on ? (held('forward') ? 1 : 0) - (held('back') ? 1 : 0) : 0;
+  driveInput.steer = on ? (held('left') ? 1 : 0) - (held('right') ? 1 : 0) : 0;
+  driveInput.boost = on && held('boost');
+  driveInput.brake = on ? held('brake') : true;
+  return driveInput;
+}
+
+// ============================================================================
+// PARTICLES — one pooled THREE.Points per blend mode (dust, smoke, debris, flashes)
+// ============================================================================
+const puffTex = canvasTexture(textCanvas(64, 64, (ctx, w, h) => {
+  const g = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.45, 'rgba(255,255,255,0.55)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+}), { repeat: false });
+const particleUniformScale = { value: 1 };
+function createParticles(max, blending) {
+  const geo = new THREE.BufferGeometry();
+  const aPos = new Float32Array(max * 3), aSize = new Float32Array(max), aAlpha = new Float32Array(max), aCol = new Float32Array(max * 3);
+  geo.setAttribute('position', new THREE.BufferAttribute(aPos, 3).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('aSize', new THREE.BufferAttribute(aSize, 1).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('aAlpha', new THREE.BufferAttribute(aAlpha, 1).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('aColor', new THREE.BufferAttribute(aCol, 3).setUsage(THREE.DynamicDrawUsage));
+  geo.setDrawRange(0, 0);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uTex: { value: puffTex }, uScale: { value: 1 } }]),
+    vertexShader: `attribute float aSize; attribute float aAlpha; attribute vec3 aColor; uniform float uScale;
+      varying float vAlpha; varying vec3 vColor;
+      #include <fog_pars_vertex>
+      void main() { vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uScale / max(0.1, -mvPosition.z); gl_Position = projectionMatrix * mvPosition;
+        vAlpha = aAlpha; vColor = aColor;
+        #include <fog_vertex>
+      }`,
+    fragmentShader: `uniform sampler2D uTex; varying float vAlpha; varying vec3 vColor;
+      #include <fog_pars_fragment>
+      void main() { vec4 t = texture2D(uTex, gl_PointCoord); gl_FragColor = vec4(vColor, t.a * vAlpha);
+        if (gl_FragColor.a < 0.004) discard;
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+        #include <fog_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending, fog: true,
+  });
+  mat.uniforms.uScale = particleUniformScale;
+  const pts = new THREE.Points(geo, mat);
+  pts.frustumCulled = false; pts.renderOrder = 2;
+  scene.add(pts);
+  const F = n => new Float32Array(max * n);
+  const p = { x: F(1), y: F(1), z: F(1), vx: F(1), vy: F(1), vz: F(1), life: F(1), max: F(1), s0: F(1), s1: F(1), a0: F(1), r: F(1), g: F(1), b: F(1), drag: F(1), grav: F(1) };
+  let n = 0;
+  const keysP = Object.keys(p);
+  return {
+    points: pts,
+    get count() { return n; },
+    emit(x, y, z, vx, vy, vz, life, s0, s1, a0, col, drag = 1, grav = 0) {
+      let i = n < max ? n++ : Math.floor(Math.random() * max);
+      p.x[i] = x; p.y[i] = y; p.z[i] = z; p.vx[i] = vx; p.vy[i] = vy; p.vz[i] = vz;
+      p.life[i] = p.max[i] = life; p.s0[i] = s0; p.s1[i] = s1; p.a0[i] = a0;
+      p.r[i] = col.r; p.g[i] = col.g; p.b[i] = col.b; p.drag[i] = drag; p.grav[i] = grav;
+    },
+    update(dt) {
+      for (let i = 0; i < n; i++) {
+        p.life[i] -= dt;
+        if (p.life[i] <= 0) { n--; for (const k of keysP) p[k][i] = p[k][n]; i--; continue; }
+        const d = Math.exp(-p.drag[i] * dt);
+        p.vx[i] *= d; p.vy[i] = p.vy[i] * d - p.grav[i] * dt; p.vz[i] *= d;
+        p.x[i] += p.vx[i] * dt; p.y[i] += p.vy[i] * dt; p.z[i] += p.vz[i] * dt;
+        if (p.grav[i] > 0) { const gy = heightAt(p.x[i], p.z[i]); if (p.y[i] < gy) { p.y[i] = gy; p.vy[i] *= -0.25; p.vx[i] *= 0.6; p.vz[i] *= 0.6; } }
+        const t = 1 - p.life[i] / p.max[i];
+        aPos[i * 3] = p.x[i]; aPos[i * 3 + 1] = p.y[i]; aPos[i * 3 + 2] = p.z[i];
+        aSize[i] = p.s0[i] + (p.s1[i] - p.s0[i]) * (1 - (1 - t) * (1 - t));
+        aAlpha[i] = p.a0[i] * Math.min(1, t * 10) * (1 - t);
+        aCol[i * 3] = p.r[i]; aCol[i * 3 + 1] = p.g[i]; aCol[i * 3 + 2] = p.b[i];
+      }
+      geo.setDrawRange(0, n);
+      for (const k of ['position', 'aSize', 'aAlpha', 'aColor']) geo.attributes[k].needsUpdate = true;
+    },
+  };
+}
+const smoke = createParticles(5000, THREE.NormalBlending);
+const glow = createParticles(800, THREE.AdditiveBlending);
+systems.push({ update(dt) {
+  particleUniformScale.value = renderer.domElement.height / (2 * Math.tan(camera.fov * DEG / 2));
+  smoke.update(dt); glow.update(dt);
+} });
+
+// ============================================================================
+// TRACK MARKS — a ring buffer of quads laid on the ground behind each track, fading after ~20 s
+// ============================================================================
+const trackMarks = (() => {
+  const MAX = 1600;
+  const pos = new Float32Array(MAX * 12), uv = new Float32Array(MAX * 8), birth = new Float32Array(MAX * 4).fill(-1e6), idx = new Uint16Array(MAX * 6);
+  for (let q = 0; q < MAX; q++) { const v = q * 4; idx.set([v, v + 2, v + 1, v + 1, v + 2, v + 3], q * 6); }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('aBirth', new THREE.BufferAttribute(birth, 1).setUsage(THREE.DynamicDrawUsage));
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  const tex = canvasTexture(textCanvas(64, 32, (ctx, w, h) => {
+    ctx.clearRect(0, 0, w, h);
+    for (let k = 0; k < 4; k++) { ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.fillRect(k * w / 4 + 2, 1, w / 4 - 7, h - 2); }
+    ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.fillRect(0, 0, w, h);
+  }));
+  const mat = new THREE.ShaderMaterial({
+    uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uTex: { value: tex }, uTime: { value: 0 } }]),
+    vertexShader: `attribute float aBirth; uniform float uTime; varying vec2 vUv; varying float vFade;
+      #include <fog_pars_vertex>
+      void main() { vUv = uv; vFade = 1.0 - smoothstep(12.0, 20.0, uTime - aBirth);
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mvPosition;
+        #include <fog_vertex>
+      }`,
+    fragmentShader: `uniform sampler2D uTex; varying vec2 vUv; varying float vFade;
+      #include <fog_pars_fragment>
+      void main() { float a = texture2D(uTex, vUv).a * 0.5 * vFade; if (a < 0.01) discard;
+        gl_FragColor = vec4(0.075, 0.06, 0.045, a);
+        #include <colorspace_fragment>
+        #include <fog_fragment>
+      }`,
+    transparent: true, depthWrite: false, fog: true, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false; mesh.renderOrder = 1;
+  scene.add(mesh);
+  let head = 0;
+  const sides = [{ last: null }, { last: null }];
+  function add(sideIdx, x, z, dx, dz, t) {
+    const S = sides[sideIdx];
+    const onPad = Math.abs(x - world.pad.x) < world.pad.half && Math.abs(z - world.pad.z) < world.pad.half;
+    if (onPad || world.waterDepthAt(x, z) > -0.1) { S.last = null; return; }
+    const px = dz * 0.3, pz = -dx * 0.3;                // half the track width, perpendicular
+    const y = heightAt(x, z) + 0.06;
+    const cur = { lx: x + px, lz: z + pz, rx: x - px, rz: z - pz, y, ly: heightAt(x + px, z + pz) + 0.06, ry: heightAt(x - px, z - pz) + 0.06, u: 0 };
+    if (S.last) {
+      const L = S.last, dist = Math.hypot(x - L.x, z - L.z);
+      if (dist > 4) { S.last = Object.assign(cur, { x, z }); return; }
+      cur.u = L.u + dist / 0.55;
+      const q = head; head = (head + 1) % MAX;
+      pos.set([L.lx, L.ly, L.lz, L.rx, L.ry, L.rz, cur.lx, cur.ly, cur.lz, cur.rx, cur.ry, cur.rz], q * 12);
+      uv.set([L.u, 0, L.u, 1, cur.u, 0, cur.u, 1], q * 8);
+      birth.fill(t, q * 4, q * 4 + 4);
+      geo.attributes.position.needsUpdate = geo.attributes.uv.needsUpdate = geo.attributes.aBirth.needsUpdate = true;
+    }
+    S.last = Object.assign(cur, { x, z });
+  }
+  return { add, mat, reset() { sides.forEach(s => s.last = null); } };
+})();
+
+// ============================================================================
+// DRIVING — physics state, model sync, wheels/belts, hull rock, dust, exhaust, marks (Part 5)
+// ============================================================================
+const START = { x: world.pad.x, z: world.pad.z + 2, yaw: Math.PI };
+let ts = createTankState(world, START.x, START.z, START.yaw);
+const rock = { p: 0, pv: 0, r: 0, rv: 0 };                // visual hull rock (spring)
+const DUST_COL = new THREE.Color(0xa08a6c), EXHAUST_COL = new THREE.Color(0x4a4a48), SPLASH_COL = new THREE.Color(0xdde6ea);
+const tankFx = { dustAcc: 0, exhaustAcc: 0, markAcc: [0, 0], lastPos: new THREE.Vector3() };
+function kickHull(p, r) { rock.pv += p; rock.rv += r; }
+const edgeMsg = document.getElementById('edgeMsg');
+
+function updateDriving(dt, t) {
+  const inp = readDriveInput();
+  const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
+  for (let k = 0; k < steps; k++) stepTank(ts, inp, dt / steps, world);
+  // hull rock: nose lifts when accelerating, dips when braking
+  const targetP = clamp(ts.accel * 0.006, -0.045, 0.035);
+  rock.pv += ((targetP - rock.p) * 70 - rock.pv * 9) * dt; rock.p += rock.pv * dt;
+  rock.rv += (-rock.r * 70 - rock.rv * 9) * dt; rock.r += rock.rv * dt;
+  // model
+  tank.root.position.set(ts.x, ts.y, ts.z);
+  tank.root.rotation.set(-ts.pitch, ts.yaw, ts.roll, 'YXZ');
+  tank.hull.rotation.set(-rock.p, 0, rock.r);
+  for (const sd of tank.sides) {
+    const v = sd.side > 0 ? ts.leftSpeed : ts.rightSpeed;
+    sd.angle += v * dt / TANK_DIM.wheelR; sd.scroll += v * dt;
+    tank.setWheelSpin(sd);
+  }
+  tank.root.updateMatrixWorld();
+  const speed = Math.abs(ts.v), fx = Math.sin(ts.yaw), fz = Math.cos(ts.yaw), lx = fz, lz = -fx;
+  // dust from the rear of each track
+  const moving = Math.max(Math.abs(ts.leftSpeed), Math.abs(ts.rightSpeed));
+  if (moving > 0.6 && ts.inWater <= 0) {
+    tankFx.dustAcc += dt * (4 + moving * 4.5) * (settings.graphics === 'high' ? 1 : 0.5);
+    while (tankFx.dustAcc > 1) {
+      tankFx.dustAcc--;
+      const side = Math.random() < 0.5 ? 1 : -1, back = ts.v >= 0 ? -3.1 : 3.1;
+      const x = ts.x + lx * side * 1.45 + fx * back, z = ts.z + lz * side * 1.45 + fz * back;
+      smoke.emit(x + (Math.random() - 0.5), heightAt(x, z) + 0.3, z + (Math.random() - 0.5),
+        -ts.vx * 0.25 + (Math.random() - 0.5) * 1.5, 0.6 + Math.random() * 1.2, -ts.vz * 0.25 + (Math.random() - 0.5) * 1.5,
+        1.6 + Math.random() * 1.4, 1.2, 4.5 + moving * 0.25, 0.32, DUST_COL, 1.1, -0.15);
+    }
+  }
+  // water splash in the shallows
+  if (ts.inWater > 0 && speed > 0.8 && Math.random() < dt * 30) {
+    const side = Math.random() < 0.5 ? 1 : -1;
+    smoke.emit(ts.x + lx * side * 1.6 + fx * 3, world.waterLevel + 0.1, ts.z + lz * side * 1.6 + fz * 3, (Math.random() - 0.5) * 2, 2 + Math.random() * 2, (Math.random() - 0.5) * 2, 0.9, 0.5, 2.2, 0.5, SPLASH_COL, 1.5, 5);
+  }
+  // exhaust puffs: more and bigger when accelerating
+  const work = clamp(Math.abs(inp.throttle) * (0.4 + Math.max(0, ts.accel) * 0.35) + (ts.boosting ? 0.6 : 0), 0, 1.6);
+  tankFx.exhaustAcc += dt * (3 + work * 22);
+  while (tankFx.exhaustAcc > 1) {
+    tankFx.exhaustAcc--;
+    const ex = tank.exhausts[Math.random() < 0.5 ? 0 : 1].getWorldPosition(_v);
+    smoke.emit(ex.x, ex.y, ex.z, -fx * (1.5 + work * 2) + ts.vx * 0.6, 0.8 + work, -fz * (1.5 + work * 2) + ts.vz * 0.6,
+      1.0 + work * 0.6, 0.35 + work * 0.25, 1.6 + work * 1.6, 0.22 + work * 0.15, EXHAUST_COL, 1.4, -0.3);
+  }
+  // track marks every ~0.5 m of travel per side
+  for (let k = 0; k < 2; k++) {
+    const side = k ? -1 : 1, sv = k ? ts.rightSpeed : ts.leftSpeed;
+    tankFx.markAcc[k] += Math.abs(sv) * dt;
+    if (tankFx.markAcc[k] > 0.5) {
+      tankFx.markAcc[k] = 0;
+      trackMarks.add(k, ts.x + lx * side * 1.45 - fx * 2.4 * Math.sign(ts.v || 1), ts.z + lz * side * 1.45 - fz * 2.4 * Math.sign(ts.v || 1), fx, fz, t);
+    }
+  }
+  trackMarks.mat.uniforms.uTime.value = t;
+  // world edge message
+  edgeMsg.classList.toggle('hidden', !ts.atEdge);
+  shadowFocus.set(ts.x, ts.y, ts.z);
+}
+systems.push({ update: updateDriving });
+
+// Temporary follow camera (replaced by the full camera system in Part 7)
+const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
+systems.push({ update(dt) {
+  if (window.__IR && window.__IR.freezeCamera) return;
+  const fx = Math.sin(ts.yaw), fz = Math.cos(ts.yaw);
+  const want = _v.set(ts.x - fx * 15, ts.y + 6.5, ts.z - fz * 15);
+  want.y = Math.max(want.y, heightAt(want.x, want.z) + 2);
+  const k = 1 - Math.exp(-5 * dt);
+  if (camPos.lengthSq() === 0) camPos.copy(want); else camPos.lerp(want, k);
+  camLook.set(ts.x + fx * 25, ts.y + 2, ts.z + fz * 25);
+  camera.position.copy(camPos); camera.lookAt(camLook);
+} });
+
 shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
-camera.position.set(world.pad.x + 6, world.pad.y + 14, world.pad.z + 40);
-camera.lookAt(world.pad.x, world.pad.y + 8, world.pad.z - 300);
 
 // ============================================================================
 // MAIN LOOP
@@ -1329,7 +1752,8 @@ document.getElementById('loading').classList.add('gone');
 // ============================================================================
 window.__IR = {
   ready: true,
-  THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world,
+  THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
+  get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
   glInfo() {
     const gl = renderer.getContext();
     const ext = gl.getExtension('WEBGL_debug_renderer_info');

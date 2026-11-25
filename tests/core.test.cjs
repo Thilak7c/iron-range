@@ -60,6 +60,108 @@ if (section('terrain')) {
   check('world edge eases the tank back and stops outward motion', at && s.x < 1000 && s.vx <= 0, s);
 }
 
+// ---------------------------------------------------------------------------
+// Driving
+// ---------------------------------------------------------------------------
+function mockWorld({ ground = () => 0, water = () => -99, colliders = [] } = {}) {
+  return { groundAt: ground, heightAt: ground, waterDepthAt: water, colliders: core.makeColliderGrid(colliders) };
+}
+function drive(w, s, inputFn, seconds, each) {
+  const dt = 1 / 60;
+  for (let t = 0; t < seconds; t += dt) { core.stepTank(s, inputFn(t, s), dt, w); if (each) each(s, t); }
+  return s;
+}
+const contactError = (s, w) => {
+  const T = CFG.TANK, P = [[T.CONTACT_X, T.CONTACT_Z], [-T.CONTACT_X, T.CONTACT_Z], [T.CONTACT_X, -T.CONTACT_Z], [-T.CONTACT_X, -T.CONTACT_Z]];
+  const fx = Math.sin(s.yaw), fz = Math.cos(s.yaw);
+  let e = 0;
+  for (const [a, b] of P) {
+    const gx = s.x + fz * a + fx * b, gz = s.z - fx * a + fz * b;
+    e = Math.max(e, Math.abs(w.groundAt(gx, gz) - core.tankPlaneY(s, a, b)));
+  }
+  return e;
+};
+if (section('drive')) {
+  const flat = mockWorld();
+  let s = core.createTankState(flat, 0, 0, 0), vmax = 0;
+  drive(flat, s, () => ({ throttle: 1, steer: 0 }), 20, st => { vmax = Math.max(vmax, st.v); });
+  check('top speed forward ≈ 45 km/h', Math.abs(vmax * 3.6 - 45) < 1.5, (vmax * 3.6).toFixed(1) + ' km/h');
+  let t60 = null; s = core.createTankState(flat, 0, 0, 0);
+  drive(flat, s, () => ({ throttle: 1, steer: 0 }), 10, (st, t) => { if (t60 === null && st.v * 3.6 >= 40) t60 = t; });
+  check('smooth acceleration (0→40 km/h takes 3–8 s)', t60 > 3 && t60 < 8, t60 && t60.toFixed(2) + ' s');
+  let stopT = null; drive(flat, s, () => ({ throttle: 0, steer: 0, brake: true }), 5, (st, t) => { if (stopT === null && Math.abs(st.v) < 0.01) stopT = t; });
+  check('braking is smooth, not instant (1–3 s from 45 km/h)', stopT > 1 && stopT < 3, stopT && stopT.toFixed(2) + ' s');
+  s = core.createTankState(flat, 0, 0, 0); let vmin = 0;
+  drive(flat, s, () => ({ throttle: -1, steer: 0 }), 12, st => { vmin = Math.min(vmin, st.v); });
+  check('top speed reverse ≈ 15 km/h', Math.abs(-vmin * 3.6 - 15) < 1, (-vmin * 3.6).toFixed(1) + ' km/h');
+  s = core.createTankState(flat, 0, 0, 0);
+  drive(flat, s, () => ({ throttle: 0, steer: 1 }), 2);
+  check('pivots on the spot when stationary (tracks turn opposite ways)', Math.hypot(s.x, s.z) < 0.05 && s.leftSpeed < 0 && s.rightSpeed > 0 && s.yaw > 0.5, { yawDeg: (s.yaw * 57.3).toFixed(1), L: s.leftSpeed.toFixed(2), R: s.rightSpeed.toFixed(2) });
+  s = core.createTankState(flat, 0, 0, 0); let skid = 0;
+  drive(flat, s, (t) => ({ throttle: 1, steer: t > 6 ? 1 : 0 }), 9, st => { const fx = Math.sin(st.yaw), fz = Math.cos(st.yaw); const sp = Math.hypot(st.vx, st.vz); if (sp > 1) skid = Math.max(skid, Math.acos(Math.min(1, (st.vx * fx + st.vz * fz) / sp)) / core.DEG); });
+  check('light skid in fast turns (2–15° slip)', skid > 2 && skid < 15, skid.toFixed(1) + '°');
+  // boost
+  s = core.createTankState(flat, 0, 0, 0); let vb = 0, minBoost = 1;
+  drive(flat, s, () => ({ throttle: 1, steer: 0, boost: true }), 12, st => { vb = Math.max(vb, st.v); minBoost = Math.min(minBoost, st.boost); });
+  check('boost is faster and drains the bar', vb * 3.6 > 50 && minBoost < 0.1, { kmh: (vb * 3.6).toFixed(1), minBoost: minBoost.toFixed(2) });
+
+  // Slopes: 25° ramp climbable, 40° wall not
+  for (const [deg, climb] of [[25, true], [40, false]]) {
+    const tn = Math.tan(deg * core.DEG), w = mockWorld({ ground: (x, z) => Math.max(0, (z - 25) * tn) });
+    s = core.createTankState(w, 0, 0, 0);
+    drive(w, s, () => ({ throttle: 1, steer: 0 }), 25);
+    const ok = climb ? s.z > 45 : s.z < 32;
+    check(`${deg}° slope is ${climb ? 'climbable' : 'blocked (max ~30°)'}`, ok, { z: s.z.toFixed(1), y: s.y.toFixed(1), blocked: s.blocked });
+  }
+  // Deep water
+  {
+    const w = mockWorld({ water: (x, z) => (z - 20) * 0.15 });
+    s = core.createTankState(w, 0, 0, 0); let minV = 99;
+    drive(w, s, () => ({ throttle: 1, steer: 0 }), 20, st => { if (st.inWater > 0) minV = Math.min(minV, st.v); });
+    const depth = (s.z - 20) * 0.15;
+    check('cannot drive into deep water (stops before 1.1 m depth + hull)', depth < 1.1 + 0.15 * 3.6 && s.blocked === 'water', { depthAtCentre: depth.toFixed(2), blocked: s.blocked });
+  }
+  // Rocks: never penetrate, never get stuck
+  {
+    const rock = { x: 0.6, z: 20, r: 1.6 }, w = mockWorld({ colliders: [rock] });
+    s = core.createTankState(w, 0, 0, 0); let worst = 0;
+    const T = CFG.TANK;
+    const pen = st => { const fx = Math.sin(st.yaw), fz = Math.cos(st.yaw), dx = rock.x - st.x, dz = rock.z - st.z;
+      const lz = dx * fx + dz * fz, lx = dx * fz - dz * fx; const d = Math.hypot(lx - core.clamp(lx, -T.HALF_WID, T.HALF_WID), lz - core.clamp(lz, -T.HALF_LEN, T.HALF_LEN)); return rock.r - d; };
+    drive(w, s, () => ({ throttle: 1, steer: 0 }), 8, st => { worst = Math.max(worst, pen(st)); });
+    const stopped = Math.abs(s.v) < 1.5 || s.z > rock.z;
+    check('rock in the way: tank stops or slides off, no penetration', worst < 0.05 && stopped, { penetration: worst.toFixed(3), z: s.z.toFixed(1), x: s.x.toFixed(2) });
+    // escape like a player would: back up, then steer round it towards a point beyond the rock
+    const wps = [[5.5, 22], [5.5, 30], [0, 45]]; let wi = 0;
+    const steerTo = st => { const [wx, wz] = wps[wi]; if (Math.hypot(wx - st.x, wz - st.z) < 3 && wi < wps.length - 1) wi++;
+      const want = Math.atan2(wps[wi][0] - st.x, wps[wi][1] - st.z); return core.clamp(core.wrapAngle(want - st.yaw) * 2, -1, 1); };
+    drive(w, s, (t, st) => t < 2.2 ? { throttle: -1, steer: 0 } : { throttle: 1, steer: steerTo(st) }, 14, st => { worst = Math.max(worst, pen(st)); });
+    check('never stuck on a rock (back up, steer round, carry on)', s.z > rock.z + 6 && worst < 0.05, { z: s.z.toFixed(1), penetration: worst.toFixed(3) });
+    // glancing hit at speed: front corner clips the rock and slides along it
+    s = core.createTankState(w, -2.7, -10, 0); drive(w, s, () => ({ throttle: 1, steer: 0 }), 8, st => { worst = Math.max(worst, pen(st)); });
+    check('glancing hit slides along the rock', s.z > rock.z + 5 && worst < 0.05, { z: s.z.toFixed(1), x: s.x.toFixed(2) });
+  }
+  // Ground contact on the real terrain: plain, tracks, hills
+  {
+    const routes = [
+      { x: world.pad.x, z: world.pad.z, yaw: Math.PI, inp: t => ({ throttle: 1, steer: Math.sin(t * 0.4) * 0.6 }) },
+      { x: 520, z: 120, yaw: 0.6, inp: t => ({ throttle: t % 20 < 15 ? 1 : -1, steer: Math.sin(t * 0.3) }) },
+      { x: -380, z: -300, yaw: 2.2, inp: t => ({ throttle: 1, steer: Math.sin(t * 0.25) * 0.8, boost: t % 10 < 3 }) },
+      { x: 150, z: -560, yaw: 3.6, inp: t => ({ throttle: 1, steer: Math.cos(t * 0.35) }) },
+    ];
+    let worstC = 0, samples = 0, over = 0, centreWorst = 0;
+    for (const r of routes) {
+      s = core.createTankState(world, r.x, r.z, r.yaw);
+      drive(world, s, r.inp, 60, st => {
+        const e = contactError(st, world); worstC = Math.max(worstC, e); samples++; if (e > 0.2) over++;
+        centreWorst = Math.max(centreWorst, Math.abs(world.groundAt(st.x, st.z) - st.y));
+      });
+    }
+    check('tank never sinks/floats > 0.2 m at its track contacts (4 min of driving)', worstC <= 0.2, { worst: worstC.toFixed(3) + ' m', framesOver: over, samples });
+    check('hull centre stays within 0.2 m of the ground under it', centreWorst <= 0.2, centreWorst.toFixed(3) + ' m');
+  }
+}
+
 module.exports = { core, world, check, results, get fails() { return fails; } };
 if (require.main === module) {
   console.log(`\n${results.length - fails}/${results.length} checks passed`);
