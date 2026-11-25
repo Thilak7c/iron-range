@@ -54,6 +54,14 @@
   #gunMarker { position: fixed; left: -9px; top: -9px; width: 18px; height: 18px; border: 2px solid rgba(242,179,61,0.9); border-radius: 50%; z-index: 3; pointer-events: none; }
   .hud-box { position: fixed; z-index: 4; padding: 6px 12px; border-radius: 8px; background: var(--hud); border: 1px solid var(--line); font: 700 15px var(--mono); color: var(--ink); }
   #rangeBox { right: 14px; bottom: 14px; }
+  #ammoBox { right: 14px; bottom: 56px; }
+  .reload-ring { position: absolute; width: 44px; height: 44px; left: -22px; top: -22px; transform: rotate(-90deg); overflow: visible; }
+  .reload-ring circle { fill: none; stroke-width: 2.5; }
+  .reload-ring .bg { stroke: rgba(0,0,0,0.35); }
+  .reload-ring .fg { stroke: var(--accent); stroke-dasharray: 113.1; stroke-dashoffset: 0; }
+  .reload-ring.ready .fg { stroke: rgba(127,224,138,0.75); }
+  #crosshair .reload-ring { background: none; box-shadow: none; }
+  .scope-ring { left: calc(50% - 40px); top: calc(50% - 40px); width: 80px; height: 80px; }
   .toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 6; padding: 10px 22px; border-radius: 8px;
     background: var(--hud-strong); border: 1px solid var(--accent); color: var(--accent); font: 700 18px var(--sans); letter-spacing: .08em; pointer-events: none; }
 </style>
@@ -70,10 +78,13 @@
 <div id="edgeMsg" class="toast hidden">Edge of the range</div>
 <div id="lockHint" class="hidden"><div class="lh-box"><div class="lh-t">Click to take control</div><div class="lh-s">Mouse aims the turret · Left click fires · Esc pauses</div></div></div>
 <canvas id="turretInd" width="96" height="96"></canvas>
-<div id="scope" class="hidden"><svg id="scopeSvg" xmlns="http://www.w3.org/2000/svg"></svg><div class="scope-info">SIGHT <span id="zoomVal">1×</span></div></div>
-<div id="crosshair" class="hidden"><div class="ch-l"></div><div class="ch-r"></div><div class="ch-t"></div><div class="ch-b"></div><div class="ch-dot"></div></div>
+<div id="scope" class="hidden"><svg id="scopeSvg" xmlns="http://www.w3.org/2000/svg"></svg><div class="scope-info">SIGHT <span id="zoomVal">1×</span></div>
+  <svg class="reload-ring scope-ring" viewBox="0 0 44 44"><circle class="bg" cx="22" cy="22" r="18"/><circle class="fg" cx="22" cy="22" r="18"/></svg></div>
+<div id="crosshair" class="hidden"><div class="ch-l"></div><div class="ch-r"></div><div class="ch-t"></div><div class="ch-b"></div><div class="ch-dot"></div>
+  <svg class="reload-ring" viewBox="0 0 44 44"><circle class="bg" cx="22" cy="22" r="18"/><circle class="fg" cx="22" cy="22" r="18"/></svg></div>
 <div id="gunMarker" class="hidden"></div>
 <div id="rangeBox" class="hud-box">RNG <span id="rangeVal">----</span></div>
+<div id="ammoBox" class="hud-box">AMMO <span id="ammoVal">20</span></div>
 <div id="devbar"><button id="gfxBtn">Graphics: High</button>
   <label class="dev">Sensitivity <input id="sensDev" type="range" min="0.2" max="3" step="0.05"></label>
   <label class="dev"><input id="invDev" type="checkbox"> Invert Y</label></div>
@@ -129,6 +140,7 @@ const CFG = {
     AIM_PITCH_MIN: -25, AIM_PITCH_MAX: 30,
   },
   GRAVITY: 9.81,
+  SOUND_SPEED: 343,          // m/s — impact sounds are delayed by distance
   SHELL: {
     SPEED: 400,              // muzzle velocity (m/s, game-tuned)
     MAX_TIME: 9,             // seconds before a shell is discarded
@@ -2044,6 +2056,209 @@ function updateSightOverlay() {
   ui.scopeSvg.innerHTML = svg;
 }
 
+// ============================================================================
+// SHOOTING — ballistic shells, sub-stepped hit tests, reload, ammo, effects (Part 8)
+// ============================================================================
+const GUN = { RELOAD: 3.0, AMMO: 20, RECOIL: 0.55 };
+const gun = { ammo: GUN.AMMO, reload: 0, recoil: 0, recoilV: 0, shotsFired: 0, unlimited: false };
+const shells = [];                         // live shells
+const hitTargets = [];                     // { segment(p0, p1) -> {t, point, info} | null } — targets register in Part 9
+const shotListeners = [];                  // (event) => {} — scoring hooks in (Part 10)
+const sfx = { boom() {}, thud() {}, clunk() {}, ding() {}, click() {}, splash() {} };   // filled in by audio (Part 14)
+let wind = null;                           // {x, z} drift acceleration on Hard (set per round)
+
+// tracer meshes (pooled)
+const tracerGeo = new THREE.CylinderGeometry(0.05, 0.05, 3.2, 6).rotateX(Math.PI / 2);
+const tracerMat = new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
+const tracerPool = Array.from({ length: 6 }, () => { const m = new THREE.Mesh(tracerGeo, tracerMat); m.visible = false; m.frustumCulled = false; scene.add(m); return m; });
+// muzzle flash: two crossed additive planes, shown for a few frames
+const flashTex = canvasTexture(textCanvas(64, 128, (ctx, w, h) => {
+  const g = ctx.createRadialGradient(w / 2, h * 0.35, 2, w / 2, h * 0.45, h * 0.55);
+  g.addColorStop(0, 'rgba(255,255,230,1)'); g.addColorStop(0.3, 'rgba(255,200,90,0.85)'); g.addColorStop(1, 'rgba(255,120,20,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+}), { repeat: false });
+const flashMat = new THREE.MeshBasicMaterial({ map: flashTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
+const flash = new THREE.Group();
+for (const r of [0, Math.PI / 2]) { const p = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 2.6).rotateX(-Math.PI / 2).translate(0, 0, 1.1), flashMat); p.rotation.z = r; flash.add(p); }
+flash.visible = false; tank.muzzle.add(flash);
+let flashTime = 0;
+
+// scorch decals: small terrain-hugging grids with a radial burn texture, fading over time
+const scorchTex = canvasTexture(textCanvas(128, 128, (ctx, w, h) => {
+  const g = ctx.createRadialGradient(w / 2, h / 2, 2, w / 2, h / 2, w / 2);
+  g.addColorStop(0, 'rgba(18,14,10,0.95)'); g.addColorStop(0.45, 'rgba(30,24,16,0.75)'); g.addColorStop(1, 'rgba(40,30,20,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+  for (let k = 0; k < 18; k++) { const a = Math.random() * 6.28, r = 20 + Math.random() * 40; ctx.fillStyle = 'rgba(20,16,12,0.35)'; ctx.beginPath(); ctx.arc(w / 2 + Math.cos(a) * r, h / 2 + Math.sin(a) * r, 3 + Math.random() * 7, 0, 7); ctx.fill(); }
+}), { srgb: true, repeat: false });
+const scorches = Array.from({ length: 30 }, () => {
+  const g = new THREE.PlaneGeometry(1, 1, 4, 4).rotateX(-Math.PI / 2);
+  g.attributes.position.setUsage(THREE.DynamicDrawUsage);
+  const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ map: scorchTex, transparent: true, depthWrite: false, roughness: 1, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -6 }));
+  m.visible = false; m.renderOrder = 1; m.frustumCulled = false; m.receiveShadow = true; scene.add(m);
+  return { m, born: -1e9 };
+});
+let scorchHead = 0;
+function placeScorch(x, z, size, t) {
+  const s = scorches[scorchHead]; scorchHead = (scorchHead + 1) % scorches.length;
+  const p = s.m.geometry.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const gx = 0, ox = (i % 5) / 4 - 0.5, oz = Math.floor(i / 5) / 4 - 0.5;
+    const wx = x + ox * size, wz = z + oz * size;
+    p.setXYZ(i, wx, heightAt(wx, wz) + 0.05 + gx, wz);
+  }
+  p.needsUpdate = true; s.m.geometry.computeBoundingSphere();
+  s.m.visible = true; s.born = t; s.m.material.opacity = 1;
+}
+
+// Easy-mode predicted impact marker (faint ring where the shell will land)
+const predictMarker = new THREE.Mesh(new THREE.RingGeometry(1.1, 1.6, 32).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0xffe08a, transparent: true, opacity: 0.45, depthWrite: false, depthTest: false, toneMapped: false }));
+predictMarker.renderOrder = 5; predictMarker.visible = false; scene.add(predictMarker);
+
+const DIRT_COL = new THREE.Color(0x6e5a42), DEBRIS_COL = new THREE.Color(0x3d3326), FIRE_COL = new THREE.Color(0xffb050), SMOKE_COL = new THREE.Color(0x8d8a84), WATER_COL = new THREE.Color(0xe8f0f2);
+
+function canFire() { return isPlaying() && gun.reload <= 0 && (gun.ammo > 0 || gun.unlimited) && !(window.__IR && window.__IR.noFire); }
+function fire() {
+  if (!canFire()) return false;
+  updateBarrelWorld();
+  const sh = createShell(muzzlePos.x, muzzlePos.y, muzzlePos.z, barrelDir.x, barrelDir.y, barrelDir.z);
+  sh.id = ++gun.shotsFired; sh.prevX = sh.x; sh.prevY = sh.y; sh.prevZ = sh.z;
+  sh.tracer = tracerPool.find(m => !m.visible) || tracerPool[0];
+  sh.tracer.visible = true;
+  shells.push(sh);
+  if (!gun.unlimited) gun.ammo--;
+  gun.reload = GUN.RELOAD;
+  // effects: flash, smoke ring, recoil, hull rock, camera shake, sound
+  flash.visible = true; flashTime = 0.07; flash.rotation.z = Math.random() * 3;
+  const up = _v.set(0, 1, 0); if (Math.abs(barrelDir.y) > 0.95) up.set(1, 0, 0);
+  const side = new THREE.Vector3().crossVectors(barrelDir, up).normalize(), up2 = new THREE.Vector3().crossVectors(side, barrelDir).normalize();
+  for (let k = 0; k < 28; k++) {
+    const a = k / 28 * Math.PI * 2, rx = Math.cos(a), ry = Math.sin(a);
+    const vx = (side.x * rx + up2.x * ry) * 7 + barrelDir.x * 4, vy = (side.y * rx + up2.y * ry) * 7 + barrelDir.y * 4, vz = (side.z * rx + up2.z * ry) * 7 + barrelDir.z * 4;
+    smoke.emit(muzzlePos.x, muzzlePos.y, muzzlePos.z, vx, vy + 0.4, vz, 1.6 + Math.random() * 0.8, 0.6, 3.0, 0.65, SMOKE_COL, 2.2, -0.2);
+  }
+  for (let k = 0; k < 10; k++) smoke.emit(muzzlePos.x + barrelDir.x * k * 0.8, muzzlePos.y + barrelDir.y * k * 0.8, muzzlePos.z + barrelDir.z * k * 0.8, barrelDir.x * (12 - k), 0.5, barrelDir.z * (12 - k), 1.8, 1.2, 4.2, 0.35, SMOKE_COL, 2.6, -0.3);
+  for (let k = 0; k < 14; k++) glow.emit(muzzlePos.x, muzzlePos.y, muzzlePos.z, barrelDir.x * 30 + (Math.random() - 0.5) * 8, barrelDir.y * 30 + (Math.random() - 0.5) * 8, barrelDir.z * 30 + (Math.random() - 0.5) * 8, 0.12, 1.2, 0.3, 1, FIRE_COL, 6);
+  // dust kicked up around the tank by the blast
+  for (let k = 0; k < 16; k++) { const a = Math.random() * 6.28, r = 3 + Math.random() * 3; const x = ts.x + Math.cos(a) * r + barrelDir.x * 4, z = ts.z + Math.sin(a) * r + barrelDir.z * 4; smoke.emit(x, heightAt(x, z) + 0.3, z, Math.cos(a) * 4, 0.6, Math.sin(a) * 4, 1.8, 1.5, 4.5, 0.25, DUST_COL, 1.5, -0.1); }
+  gun.recoilV = -9;
+  const ty = turretState.yaw;                    // rock back away from the gun direction
+  kickHull(-Math.cos(ty) * 0.35, -Math.sin(ty) * 0.3);
+  addShake(sightActive() ? 0.45 : 0.6);
+  sfx.boom();
+  for (const l of shotListeners) l({ type: 'fired', shell: sh });
+  return true;
+}
+window.addEventListener('mousedown', e => { if (e.button === 0 && pointer.locked && isPlaying()) fire(); });
+
+// Segment test against boulders, trees and the tower (vertical cylinders)
+const _cols = [];
+function segmentVsColliders(x0, y0, z0, x1, y1, z1) {
+  world.colliders.query((x0 + x1) / 2, (z0 + z1) / 2, Math.hypot(x1 - x0, z1 - z0) / 2 + 5, _cols);
+  let best = null;
+  for (const c of _cols) {
+    if (c.disabled || c.kind === 'post' || c.kind === 'sign') continue;
+    const dx = x1 - x0, dz = z1 - z0, fx = x0 - c.x, fz = z0 - c.z;
+    const a = dx * dx + dz * dz, b = 2 * (fx * dx + fz * dz), cc = fx * fx + fz * fz - c.r * c.r * 0.7;
+    if (a < 1e-9) continue;
+    const disc = b * b - 4 * a * cc; if (disc < 0) continue;
+    const t = (-b - Math.sqrt(disc)) / (2 * a);
+    if (t < 0 || t > 1) continue;
+    const y = y0 + (y1 - y0) * t; if (y > c.top || y < c.bottom) continue;
+    if (!best || t < best.t) best = { t, x: x0 + dx * t, y, z: z0 + dz * t, kind: c.kind };
+  }
+  return best;
+}
+
+function impactEffects(x, y, z, kind, t) {
+  const water = world.waterDepthAt(x, z) > 0 && y <= world.waterLevel + 0.5;
+  if (water) {
+    for (let k = 0; k < 40; k++) smoke.emit(x, world.waterLevel, z, (Math.random() - 0.5) * 6, 8 + Math.random() * 14, (Math.random() - 0.5) * 6, 1.6, 0.8, 3.2, 0.6, WATER_COL, 0.6, 9.81);
+    for (let k = 0; k < 10; k++) smoke.emit(x, world.waterLevel + 1, z, (Math.random() - 0.5) * 3, 2, (Math.random() - 0.5) * 3, 2.2, 2, 6, 0.3, WATER_COL, 1, 0);
+  } else {
+    for (let k = 0; k < 26; k++) smoke.emit(x + (Math.random() - 0.5) * 2, y + 0.4, z + (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 7, 3 + Math.random() * 9, (Math.random() - 0.5) * 7, 2.6 + Math.random() * 1.8, 2.2, 9.5, 0.72, DIRT_COL, 1.3, 1.5);
+    for (let k = 0; k < 36; k++) smoke.emit(x, y + 0.3, z, (Math.random() - 0.5) * 16, 6 + Math.random() * 14, (Math.random() - 0.5) * 16, 1.6 + Math.random(), 0.28, 0.22, 1, DEBRIS_COL, 0.2, 18);
+    for (let k = 0; k < 12; k++) glow.emit(x, y + 0.6, z, (Math.random() - 0.5) * 12, 2 + Math.random() * 8, (Math.random() - 0.5) * 12, 0.18, 1.8, 0.6, 1, FIRE_COL, 4);
+    if (kind === 'ground') placeScorch(x, z, 3.2, t);
+  }
+  const dist = Math.hypot(x - ts.x, y - ts.y, z - ts.z);
+  if (dist < 60) addShake(0.25 * (1 - dist / 60));
+  sfx.thud(dist / CFG.SOUND_SPEED, dist, water);
+}
+
+function updateShooting(dt, t) {
+  // reload + clunk
+  if (gun.reload > 0) { gun.reload -= dt; if (gun.reload <= 0) { gun.reload = 0; sfx.clunk(); } }
+  // barrel recoil spring
+  gun.recoilV += (-gun.recoil * 160 - gun.recoilV * 16) * dt;
+  gun.recoil = clamp(gun.recoil + gun.recoilV * dt, -GUN.RECOIL, 0.02);
+  tank.barrel.position.z = gun.recoil;
+  if (flashTime > 0) { flashTime -= dt; if (flashTime <= 0) flash.visible = false; }
+  // shells: sub-steps so fast shells can't skip through thin boards
+  for (let i = shells.length - 1; i >= 0; i--) {
+    const sh = shells[i];
+    let done = false, steps = Math.max(1, Math.ceil(dt / CFG.SHELL.STEP));
+    const sdt = dt / steps;
+    for (let k = 0; k < steps && !done; k++) {
+      const x0 = sh.x, y0 = sh.y, z0 = sh.z;
+      stepShell(sh, sdt, wind);
+      // targets
+      let best = null;
+      for (const ht of hitTargets) { const h = ht.segment(x0, y0, z0, sh.x, sh.y, sh.z); if (h && (!best || h.t < best.t)) best = h; }
+      const col = segmentVsColliders(x0, y0, z0, sh.x, sh.y, sh.z);
+      if (col && (!best || col.t < best.t)) best = { t: col.t, point: new THREE.Vector3(col.x, col.y, col.z), kind: col.kind };
+      // terrain
+      if (sh.y < heightAt(sh.x, sh.z)) {
+        let a = 0, b = 1;
+        for (let n = 0; n < 18; n++) { const m = (a + b) / 2; if (y0 + (sh.y - y0) * m < heightAt(x0 + (sh.x - x0) * m, z0 + (sh.z - z0) * m)) b = m; else a = m; }
+        const m = (a + b) / 2;
+        if (!best || m < best.t) best = { t: m, point: new THREE.Vector3(x0 + (sh.x - x0) * m, y0 + (sh.y - y0) * m, z0 + (sh.z - z0) * m), kind: 'ground' };
+      }
+      if (best) {
+        done = true;
+        const p = best.point, dist = Math.hypot(p.x - sh.ox, p.y - sh.oy, p.z - sh.oz);
+        if (best.onHit) best.onHit(best, sh);
+        impactEffects(p.x, p.y, p.z, best.kind || 'target', t);
+        for (const l of shotListeners) l({ type: best.target ? 'hit' : 'miss', shell: sh, hit: best, dist, point: p });
+      } else if (sh.t > CFG.SHELL.MAX_TIME || Math.abs(sh.x) > 1100 || Math.abs(sh.z) > 1100) {
+        done = true;
+        for (const l of shotListeners) l({ type: 'miss', shell: sh, hit: null, dist: 0, point: null });
+      }
+    }
+    // tracer + trail
+    const tr = sh.tracer;
+    if (done) { tr.visible = false; shells.splice(i, 1); continue; }
+    tr.position.set(sh.x, sh.y, sh.z); tr.lookAt(sh.x + sh.vx, sh.y + sh.vy, sh.z + sh.vz);
+    const segs = Math.ceil(Math.hypot(sh.x - sh.prevX, sh.y - sh.prevY, sh.z - sh.prevZ) / 4);
+    for (let k = 0; k < segs; k++) { const f = k / segs; glow.emit(lerp(sh.prevX, sh.x, f), lerp(sh.prevY, sh.y, f), lerp(sh.prevZ, sh.z, f), 0, 0, 0, 0.35, 0.55, 0.3, 0.55, FIRE_COL, 0); }
+    if (Math.random() < 0.6) smoke.emit(sh.x, sh.y, sh.z, 0, 0.2, 0, 1.4, 0.4, 1.4, 0.12, SMOKE_COL, 1, -0.1);
+    sh.prevX = sh.x; sh.prevY = sh.y; sh.prevZ = sh.z;
+  }
+  // scorch fade (~40 s)
+  for (const s of scorches) if (s.m.visible) { const a = 1 - clamp((t - s.born - 30) / 10, 0, 1); s.m.material.opacity = a; if (a <= 0) s.m.visible = false; }
+  // Easy: predicted impact marker
+  const showPredict = settings.difficulty === 'easy' && isPlaying() && cam.mode !== 'orbit';
+  predictMarker.visible = false;
+  if (showPredict) {
+    updateBarrelWorld();
+    const r = simulateShell(muzzlePos.x, muzzlePos.y, muzzlePos.z, barrelDir.x, barrelDir.y, barrelDir.z, heightAt, wind, 6);
+    if (r.hit) { predictMarker.visible = true; predictMarker.position.set(r.x, r.y + 0.15, r.z); const d = camera.position.distanceTo(predictMarker.position); predictMarker.scale.setScalar(clamp(d / 60, 1, 10)); }
+  }
+  updateReloadUI();
+}
+systems.push({ update: updateShooting });
+
+// Reload ring (around the crosshair and in the sight) + ammo readout
+const reloadRings = [...document.querySelectorAll('.reload-ring circle.fg')];
+const ammoEl = document.getElementById('ammoVal');
+let lastAmmoTxt = '';
+function updateReloadUI() {
+  const f = gun.reload > 0 ? 1 - gun.reload / GUN.RELOAD : 1;
+  for (const c of reloadRings) { c.style.strokeDashoffset = String(113.1 * (1 - f)); c.parentNode.classList.toggle('ready', f >= 1); }
+  const txt = gun.unlimited ? '∞' : String(gun.ammo);
+  if (txt !== lastAmmoTxt) { ammoEl.textContent = txt; lastAmmoTxt = txt; }
+}
+
 shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
 
 // ============================================================================
@@ -2072,6 +2287,7 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
+  fire, gun, shells, simulateShell, elevationForRange, hitTargets, shotListeners, get wind() { return wind; }, set wind(v) { wind = v; },
   aim, aimDelta: applyAimDelta, get turret() { return turretState; }, cam, rangefinder, castRay, aimTarget,
   glInfo() {
     const gl = renderer.getContext();

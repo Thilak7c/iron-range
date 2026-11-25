@@ -178,7 +178,34 @@ if (section('turret')) {
   check('gun elevation is rate-limited (10°/s)', Math.abs(g3.pitch / core.DEG - 10) < 1e-6, (g3.pitch / core.DEG).toFixed(2) + '° after 1 s');
 }
 
-module.exports = { core, world, check, results, get fails() { return fails; } };
+// ---------------------------------------------------------------------------
+// Ballistics: simulated landing distance vs the closed-form answer (flat ground)
+// ---------------------------------------------------------------------------
+const ballisticsTable = [];
+if (section('ballistics')) {
+  const v = CFG.SHELL.SPEED, g = CFG.GRAVITY, h0 = 2.4;
+  for (const deg of [0.5, 1, 2, 5, 10]) {
+    const th = deg * core.DEG, vy = v * Math.sin(th), vx = v * Math.cos(th);
+    const tFlight = (vy + Math.sqrt(vy * vy + 2 * g * h0)) / g, expected = vx * tFlight;
+    const r = core.simulateShell(0, h0, 0, 0, Math.sin(th), Math.cos(th), () => 0, null, 60);
+    // the in-game stepper (240 Hz sub-steps) too
+    const sh = core.createShell(0, h0, 0, 0, Math.sin(th), Math.cos(th)); let px = 0, py = h0, pz = 0;
+    while (sh.y > 0) { px = sh.x; py = sh.y; pz = sh.z; core.stepShell(sh, CFG.SHELL.STEP); }
+    const f = py / (py - sh.y), game = Math.hypot(px + (sh.x - px) * f, pz + (sh.z - pz) * f);
+    const sim = Math.hypot(r.x, r.z);
+    ballisticsTable.push({ elevation: deg + '°', expected_m: +expected.toFixed(1), simulated_m: +sim.toFixed(1), inGame_m: +game.toFixed(1), error_pct: +(Math.abs(game - expected) / expected * 100).toFixed(3), flight_s: +tFlight.toFixed(2) });
+  }
+  console.table(ballisticsTable);
+  const five = ballisticsTable.find(r => r.elevation === '5°');
+  check('shell fired at +5° lands at the expected distance (±2%)', five.error_pct < 2, five);
+  check('every tested elevation within ±2%', ballisticsTable.every(r => r.error_pct < 2));
+  const e800 = core.elevationForRange(800, 0), e200 = core.elevationForRange(200, 0);
+  check('far targets need a higher aim (800 m vs 200 m)', e800 > e200 * 3, { at200: (e200 / core.DEG).toFixed(3) + '°', at800: (e800 / core.DEG).toFixed(3) + '°' });
+  const wind = { x: CFG.SHELL.WIND_HARD, z: 0 }, still = core.simulateShell(0, h0, 0, 0, Math.sin(e800), Math.cos(e800), () => 0), drift = core.simulateShell(0, h0, 0, 0, Math.sin(e800), Math.cos(e800), () => 0, wind);
+  check('Hard wind drifts the shell a little (0.3–3 m at 800 m)', Math.abs(drift.x - still.x) > 0.3 && Math.abs(drift.x - still.x) < 3, (drift.x - still.x).toFixed(2) + ' m');
+}
+
+module.exports = { core, world, check, results, ballisticsTable, get fails() { return fails; } };
 if (require.main === module) {
   console.log(`\n${results.length - fails}/${results.length} checks passed`);
   process.exit(fails ? 1 : 0);
