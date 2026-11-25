@@ -162,6 +162,22 @@ if (section('drive')) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Turret + gun
+// ---------------------------------------------------------------------------
+if (section('turret')) {
+  const t = core.createTurretState(); let secs = 0;
+  while (Math.abs(core.wrapAngle(Math.PI * 0.999 - t.yaw)) > 0.001 && secs < 20) { core.stepTurret(t, Math.PI * 0.999, 0, 1 / 60); secs += 1 / 60; }
+  check('turret traverse ≈ 30°/s (180° in ~6 s)', Math.abs(secs - 6) < 0.15, secs.toFixed(2) + ' s');
+  const g = core.createTurretState();
+  for (let k = 0; k < 600; k++) core.stepTurret(g, 0, 45 * core.DEG, 1 / 60);
+  const g2 = core.createTurretState();
+  for (let k = 0; k < 600; k++) core.stepTurret(g2, 0, -45 * core.DEG, 1 / 60);
+  check('gun elevation clamps to −8°…+20°', Math.abs(g.pitch / core.DEG - 20) < 1e-6 && Math.abs(g2.pitch / core.DEG + 8) < 1e-6, [g2.pitch / core.DEG, g.pitch / core.DEG]);
+  const g3 = core.createTurretState(); core.stepTurret(g3, 0, 20 * core.DEG, 1);
+  check('gun elevation is rate-limited (10°/s)', Math.abs(g3.pitch / core.DEG - 10) < 1e-6, (g3.pitch / core.DEG).toFixed(2) + '° after 1 s');
+}
+
 module.exports = { core, world, check, results, get fails() { return fails; } };
 if (require.main === module) {
   console.log(`\n${results.length - fails}/${results.length} checks passed`);

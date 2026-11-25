@@ -30,6 +30,12 @@
   #devbar { position: fixed; left: 12px; bottom: 12px; z-index: 5; display: flex; gap: 8px; }
   button { font: 600 14px var(--sans); color: var(--ink); background: var(--hud-strong); border: 1px solid var(--line); border-radius: 6px; padding: 8px 14px; cursor: pointer; }
   button:hover { border-color: var(--accent); }
+  #lockHint { position: fixed; inset: 0; z-index: 8; display: grid; place-items: center; cursor: pointer; background: rgba(5,8,6,0.25); }
+  #lockHint .lh-box { padding: 18px 30px; border-radius: 10px; background: var(--hud-strong); border: 1px solid var(--line); text-align: center; }
+  #lockHint .lh-t { font: 700 24px var(--sans); color: var(--accent); letter-spacing: .05em; }
+  #lockHint .lh-s { margin-top: 6px; color: var(--dim); font-size: 14px; }
+  #turretInd { position: fixed; left: 14px; bottom: 64px; z-index: 4; background: var(--hud); border: 1px solid var(--line); border-radius: 8px; }
+  label.dev { display: flex; align-items: center; gap: 6px; font: 13px var(--sans); color: var(--ink); background: var(--hud-strong); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
   .toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 6; padding: 10px 22px; border-radius: 8px;
     background: var(--hud-strong); border: 1px solid var(--accent); color: var(--accent); font: 700 18px var(--sans); letter-spacing: .08em; pointer-events: none; }
 </style>
@@ -44,7 +50,11 @@
 <div id="view"></div>
 <div id="loading"><div><div class="t">IRON RANGE</div><div class="s" id="loadMsg">Building the range…</div></div></div>
 <div id="edgeMsg" class="toast hidden">Edge of the range</div>
-<div id="devbar"><button id="gfxBtn">Graphics: High</button></div>
+<div id="lockHint" class="hidden"><div class="lh-box"><div class="lh-t">Click to take control</div><div class="lh-s">Mouse aims the turret · Left click fires · Esc pauses</div></div></div>
+<canvas id="turretInd" width="96" height="96"></canvas>
+<div id="devbar"><button id="gfxBtn">Graphics: High</button>
+  <label class="dev">Sensitivity <input id="sensDev" type="range" min="0.2" max="3" step="0.05"></label>
+  <label class="dev"><input id="invDev" type="checkbox"> Invert Y</label></div>
 
 <script type="module">
 import * as THREE from 'three';
@@ -88,6 +98,13 @@ const CFG = {
     CONTACT_X: 1.45, CONTACT_Z: 2.75,       // the 4 ground samples under the tracks
     GAUGE: 2.9,              // track centre-to-centre
     SUSPENSION: 45,          // ground-following stiffness (1/s)
+  },
+  TURRET: {
+    TRAVERSE: 30,            // deg/s turret rotation (heavy feel)
+    ELEV_RATE: 10,           // deg/s gun elevation
+    ELEV_MIN: -8, ELEV_MAX: 20,
+    MOUSE_RAD_PER_PX: 0.0021, // aim change per mouse pixel at sensitivity 1
+    AIM_PITCH_MIN: -25, AIM_PITCH_MAX: 30,
   },
 };
 
@@ -594,8 +611,22 @@ function stepTank(s, inp, dt, world) {
   return s;
 }
 
+// ---------------------------------------------------------------------------
+// TURRET + GUN — rate-limited traverse and elevation towards a desired (hull-local) direction
+// ---------------------------------------------------------------------------
+function createTurretState() { return { yaw: 0, pitch: 0, onTarget: true }; }
+function stepTurret(t, wantYaw, wantPitch, dt) {
+  const C = CFG.TURRET;
+  const dy = wrapAngle(wantYaw - t.yaw), maxY = C.TRAVERSE * DEG * dt;
+  t.yaw = wrapAngle(t.yaw + clamp(dy, -maxY, maxY));
+  const wp = clamp(wantPitch, C.ELEV_MIN * DEG, C.ELEV_MAX * DEG);
+  t.pitch = approach(t.pitch, wp, C.ELEV_RATE * DEG * dt);
+  t.onTarget = Math.abs(wrapAngle(wantYaw - t.yaw)) < 0.25 * DEG && Math.abs(wp - t.pitch) < 0.15 * DEG;
+  return t;
+}
+
 const __core = { CFG, clamp, lerp, smoothstep, DEG, wrapAngle, mulberry32, makeNoise2D, sampleCurve, buildLayout, buildWorld, applyWorldEdge, segDist, makeColliderGrid,
-  approach, createTankState, tankContactHeights, tankPlaneY, settleTank, stepTank };
+  approach, createTankState, tankContactHeights, tankPlaneY, settleTank, stepTank, createTurretState, stepTurret };
 /* @core-end */
 
 // ============================================================================
@@ -719,6 +750,11 @@ document.getElementById('gfxBtn').addEventListener('click', () => {
   settings.graphics = settings.graphics === 'high' ? 'low' : 'high';
   saveSettings(); applyGraphics();
   document.getElementById('gfxBtn').textContent = 'Graphics: ' + (settings.graphics === 'high' ? 'High' : 'Low');
+{ // temporary settings controls (moved into the Settings menu in Part 11)
+  const sens = document.getElementById('sensDev'), inv = document.getElementById('invDev');
+  if (sens) { sens.value = settings.sensitivity; sens.addEventListener('input', () => { settings.sensitivity = +sens.value; saveSettings(); }); }
+  if (inv) { inv.checked = settings.invertY; inv.addEventListener('change', () => { settings.invertY = inv.checked; saveSettings(); }); }
+}
 });
 document.getElementById('gfxBtn').textContent = 'Graphics: ' + (settings.graphics === 'high' ? 'High' : 'Low');
 
@@ -1713,11 +1749,79 @@ function updateDriving(dt, t) {
 }
 systems.push({ update: updateDriving });
 
-// Temporary follow camera (replaced by the full camera system in Part 7)
+// ============================================================================
+// AIMING — pointer lock, mouse/keyboard aim, rate-limited turret and gun (Part 6)
+// The mouse moves a desired world-space aim; the turret chases it at its traverse rate.
+// ============================================================================
+const aim = { yaw: START.yaw, pitch: 0 };                 // desired aim, world space
+let turretState = createTurretState();
+const aimTarget = new THREE.Vector3();                   // world point the gun should point at (set by the camera, Part 7)
+let aimTargetValid = false;
+const pointer = { locked: false };
+const lockHint = document.getElementById('lockHint');
+const canvasEl = renderer.domElement;
+function requestLock() { if (canvasEl.requestPointerLock && !pointer.locked) { try { const r = canvasEl.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch (e) {} } }
+canvasEl.addEventListener('click', () => { if (isPlaying()) requestLock(); });
+lockHint.addEventListener('click', () => { if (isPlaying()) requestLock(); });
+document.addEventListener('pointerlockchange', () => {
+  pointer.locked = document.pointerLockElement === canvasEl;
+  for (const h of lockHandlers) h(pointer.locked);
+});
+const lockHandlers = [];
+function applyAimDelta(dx, dy) {
+  const k = CFG.TURRET.MOUSE_RAD_PER_PX * settings.sensitivity * zoomAimScale();
+  aim.yaw = wrapAngle(aim.yaw - dx * k);
+  aim.pitch = clamp(aim.pitch - dy * k * (settings.invertY ? -1 : 1), CFG.TURRET.AIM_PITCH_MIN * DEG, CFG.TURRET.AIM_PITCH_MAX * DEG);
+}
+let zoomAimScale = () => 1;                              // finer aim when zoomed (Part 7)
+document.addEventListener('mousemove', e => { if (pointer.locked && isPlaying()) applyAimDelta(e.movementX || 0, e.movementY || 0); });
+
+// Desired world direction -> hull-local yaw/pitch for the turret and gun.
+const _hullQ = new THREE.Quaternion(), _dir = new THREE.Vector3(), _gunPos = new THREE.Vector3();
+function gunPivotWorld(out) { return tank.gunPivot.getWorldPosition(out); }
+function updateAiming(dt) {
+  const on = isPlaying();
+  // keyboard alternatives: Q/E traverse, R/F elevation (move the desired aim at the gun's own rates)
+  if (on) {
+    const kq = (held('turretL') ? 1 : 0) - (held('turretR') ? 1 : 0), kr = (held('gunUp') ? 1 : 0) - (held('gunDown') ? 1 : 0);
+    if (kq) aim.yaw = wrapAngle(aim.yaw + kq * CFG.TURRET.TRAVERSE * DEG * dt);
+    if (kr) aim.pitch = clamp(aim.pitch + kr * CFG.TURRET.ELEV_RATE * DEG * dt, CFG.TURRET.AIM_PITCH_MIN * DEG, CFG.TURRET.AIM_PITCH_MAX * DEG);
+  }
+  gunPivotWorld(_gunPos);
+  if (aimTargetValid) _dir.copy(aimTarget).sub(_gunPos).normalize();
+  else _dir.set(Math.sin(aim.yaw) * Math.cos(aim.pitch), Math.sin(aim.pitch), Math.cos(aim.yaw) * Math.cos(aim.pitch));
+  // into hull space (root rotation includes slope pitch/roll)
+  tank.root.getWorldQuaternion(_hullQ).invert();
+  _dir.applyQuaternion(_hullQ);
+  const wantYaw = Math.atan2(_dir.x, _dir.z), wantPitch = Math.atan2(_dir.y, Math.hypot(_dir.x, _dir.z));
+  stepTurret(turretState, wantYaw, wantPitch, dt);
+  tank.turret.rotation.y = turretState.yaw;
+  tank.gunPivot.rotation.x = -turretState.pitch;
+  lockHint.classList.toggle('hidden', !on || pointer.locked || !!(window.__IR && window.__IR.hideLockHint));
+}
+systems.push({ update: updateAiming });
+
+// Turret indicator: hull outline with the turret/gun direction (bottom-left; refined in Part 13)
+const turretInd = document.getElementById('turretInd'), tctx = turretInd.getContext('2d');
+function drawTurretIndicator() {
+  const w = turretInd.width, h = turretInd.height, c = tctx;
+  c.clearRect(0, 0, w, h);
+  c.save(); c.translate(w / 2, h / 2);
+  c.strokeStyle = 'rgba(233,241,223,0.85)'; c.lineWidth = 2;
+  c.strokeRect(-14, -26, 28, 52);                                   // hull (front = up)
+  c.fillStyle = 'rgba(233,241,223,0.25)'; c.fillRect(-14, -26, 6, 52); c.fillRect(8, -26, 6, 52);
+  c.rotate(-turretState.yaw);                                        // turret yaw (left = anticlockwise)
+  c.fillStyle = 'rgba(242,179,61,0.9)'; c.beginPath(); c.arc(0, 0, 10, 0, Math.PI * 2); c.fill();
+  c.fillRect(-2, -38, 4, 32);
+  c.restore();
+}
+systems.push({ update: drawTurretIndicator });
+
+// Temporary follow camera (replaced by the full camera system in Part 7) — now follows the aim
 const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
 systems.push({ update(dt) {
   if (window.__IR && window.__IR.freezeCamera) return;
-  const fx = Math.sin(ts.yaw), fz = Math.cos(ts.yaw);
+  const fx = Math.sin(aim.yaw), fz = Math.cos(aim.yaw);
   const want = _v.set(ts.x - fx * 15, ts.y + 6.5, ts.z - fz * 15);
   want.y = Math.max(want.y, heightAt(want.x, want.z) + 2);
   const k = 1 - Math.exp(-5 * dt);
@@ -1754,6 +1858,7 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
+  aim, aimDelta: applyAimDelta, get turret() { return turretState; },
   glInfo() {
     const gl = renderer.getContext();
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
