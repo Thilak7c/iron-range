@@ -76,6 +76,40 @@
   #hitMarker i:nth-child(3) { transform: rotate(225deg) translateX(14px); } #hitMarker i:nth-child(4) { transform: rotate(315deg) translateX(14px); }
   #hitMarker.show { animation: hm .45s ease-out; }
   @keyframes hm { 0% { opacity: 1; transform: scale(1.4); } 100% { opacity: 0; transform: scale(1); } }
+  body:not([data-state="playing"]):not([data-state="paused"]) .hud { display: none !important; }
+  #toast { top: 30%; }
+  #screens .screen { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; background: radial-gradient(ellipse at center, rgba(8,12,9,0.35), rgba(8,12,9,0.75)); overflow: auto; padding: 16px; }
+  body[data-state="menu"] #scr-menu { background: linear-gradient(90deg, rgba(8,12,9,0.85) 0, rgba(8,12,9,0.55) 40%, rgba(8,12,9,0) 70%); place-items: center start; padding-left: 7vw; }
+  .panel { width: min(440px, 100%); padding: 26px 28px; border-radius: 14px; background: rgba(14,20,16,0.88); border: 1px solid var(--line); box-shadow: 0 20px 60px rgba(0,0,0,0.5); display: flex; flex-direction: column; gap: 10px; }
+  .panel.wide { width: min(780px, 100%); }
+  .panel h1 { margin: 0; font: 800 46px var(--sans); letter-spacing: .18em; color: var(--ink); }
+  .panel h2 { margin: 0 0 6px; font: 800 26px var(--sans); letter-spacing: .08em; }
+  .panel .sub { color: var(--dim); margin: -4px 0 10px; } .panel .sub b { color: var(--accent); }
+  .panel button { width: 100%; padding: 11px 14px; font-size: 15px; }
+  .panel button.big { background: var(--accent); color: #1b1606; border-color: var(--accent); font-size: 17px; }
+  .panel button.big:hover { filter: brightness(1.08); }
+  .panel .row { display: flex; gap: 8px; } .panel .row button { flex: 1; }
+  .panel .note, .panel .foot { margin: 0; color: var(--dim); font-size: 13px; }
+  .field { display: flex; flex-direction: column; gap: 6px; font-size: 14px; color: var(--ink); }
+  .field.check { flex-direction: row; align-items: center; gap: 8px; }
+  .field input[type=range] { width: 100%; accent-color: var(--accent); }
+  .seg { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: transparent; padding: 8px; }
+  .seg button.on { background: rgba(242,179,61,0.22); color: var(--accent); }
+  .kbd-wrap { display: flex; gap: 24px; flex-wrap: wrap; align-items: flex-start; }
+  .kb { display: flex; flex-direction: column; gap: 6px; }
+  .kr { display: flex; gap: 6px; }
+  kbd { position: relative; width: 52px; height: 48px; border-radius: 7px; background: #242a24; border: 1px solid #4a5446; box-shadow: 0 3px 0 #111; font: 700 14px var(--sans); color: var(--ink); display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  kbd i { font: 9px var(--sans); color: var(--dim); font-style: normal; margin-top: 2px; }
+  kbd.hl { border-color: var(--accent); } kbd.w2 { width: 76px; } kbd.w3 { width: 110px; } kbd.w6 { width: 228px; } kbd.gap { visibility: hidden; }
+  .mouse-list { margin: 0; padding-left: 18px; max-width: 330px; color: var(--ink); font-size: 14px; line-height: 1.55; } .mouse-list b { color: var(--accent); }
+  .res-score { font: 800 56px var(--sans); color: var(--accent); } .res-score small { font-size: 16px; color: var(--dim); margin-left: 8px; }
+  .res-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .res-grid div { background: rgba(255,255,255,0.04); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; }
+  .res-grid b { font: 700 20px var(--mono); } .res-grid span { color: var(--dim); font-size: 12px; }
+  .res-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .res-table th, .res-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); } .res-table th { color: var(--dim); font-weight: 600; }
+  @media (max-width: 640px) { .res-grid { grid-template-columns: repeat(2, 1fr); } .panel h1 { font-size: 34px; } }
   .toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 6; padding: 10px 22px; border-radius: 8px;
     background: var(--hud-strong); border: 1px solid var(--accent); color: var(--accent); font: 700 18px var(--sans); letter-spacing: .08em; pointer-events: none; }
 </style>
@@ -90,22 +124,80 @@
 <div id="view"></div>
 <div id="loading"><div><div class="t">IRON RANGE</div><div class="s" id="loadMsg">Building the range…</div></div></div>
 <div id="edgeMsg" class="toast hidden">Edge of the range</div>
+<div id="toast" class="toast hidden"></div>
+<div id="screens">
+  <section id="scr-menu" class="screen hidden"><div class="panel">
+    <h1>IRON RANGE</h1><div class="sub">Target practice with the <b>Ranger</b></div>
+    <button class="big" data-act="play">Play Range Challenge</button>
+    <button data-act="free">Free Drive</button>
+    <div class="field"><span>Difficulty</span><div class="seg" data-seg="difficulty"><button data-val="easy">Easy</button><button data-val="normal">Normal</button><button data-val="hard">Hard</button></div></div>
+    <p class="note" id="diffNote"></p>
+    <div class="row"><button data-act="board">Leaderboard</button><button data-act="settings">Settings</button><button data-act="help">Controls</button></div>
+    <p class="foot">Range Challenge: 3 minutes · 20 shells · drive to good positions and score as much as you can.</p>
+  </div></section>
+  <section id="scr-pause" class="screen hidden"><div class="panel">
+    <h2>Paused</h2>
+    <button class="big" data-act="resume">Resume</button>
+    <button data-act="restart">Restart round</button>
+    <div class="row"><button data-act="settings">Settings</button><button data-act="help">Controls</button></div>
+    <button data-act="quit">Quit to menu</button>
+  </div></section>
+  <section id="scr-settings" class="screen hidden"><div class="panel">
+    <h2>Settings</h2>
+    <label class="field"><span>Mouse sensitivity <b id="sensOut"></b></span><input type="range" id="setSens" min="0.2" max="3" step="0.05"></label>
+    <label class="field check"><input type="checkbox" id="setInvert"> <span>Invert Y (mouse up aims down)</span></label>
+    <div class="field"><span>Graphics</span><div class="seg" data-seg="graphics"><button data-val="high">High</button><button data-val="low">Low</button></div></div>
+    <label class="field"><span>Master volume <b id="volOut"></b></span><input type="range" id="setVol" min="0" max="1" step="0.05"></label>
+    <label class="field check"><input type="checkbox" id="setMute"> <span>Mute (M)</span></label>
+    <div class="field" id="clearBox"></div>
+    <button data-act="back">Back</button>
+  </div></section>
+  <section id="scr-help" class="screen hidden"><div class="panel wide">
+    <h2>Controls</h2>
+    <div class="kbd-wrap">
+      <div class="kb">
+        <div class="kr"><kbd class="w2">Esc<i>pause</i></kbd><kbd class="gap"></kbd><kbd>Q<i>turret ◄</i></kbd><kbd class="hl">W<i>forward</i></kbd><kbd>E<i>turret ►</i></kbd><kbd>R<i>gun up</i></kbd></div>
+        <div class="kr"><kbd class="w2">Tab<i>scores</i></kbd><kbd class="hl">A<i>left</i></kbd><kbd class="hl">S<i>reverse</i></kbd><kbd class="hl">D<i>right</i></kbd><kbd>F<i>gun down</i></kbd></div>
+        <div class="kr"><kbd class="w3">Shift<i>boost</i></kbd><kbd>C<i>camera</i></kbd><kbd>M<i>mute</i></kbd><kbd class="gap"></kbd><kbd class="hl">↑</kbd></div>
+        <div class="kr"><kbd class="w6">Space<i>brake</i></kbd><kbd class="hl">←</kbd><kbd class="hl">↓</kbd><kbd class="hl">→</kbd></div>
+      </div>
+      <ul class="mouse-list">
+        <li><b>Click</b> the game to take control (pointer lock)</li>
+        <li><b>Move mouse</b> — aim; the turret follows at 30°/s, the gun from −8° to +20°</li>
+        <li><b>Left click</b> — fire (3 s reload)</li>
+        <li><b>Hold right click</b> — gunner sight zoom; <b>scroll</b> for 2× / 4×</li>
+        <li><b>C</b> — switch chase camera ↔ gunner sight</li>
+        <li>Far targets need a higher aim: use the sight's range marks (2 = 200 m … 8 = 800 m) and the rangefinder.</li>
+      </ul>
+    </div>
+    <button data-act="back">Back</button>
+  </div></section>
+  <section id="scr-results" class="screen hidden"><div class="panel wide">
+    <h2 id="resTitle">Round complete</h2>
+    <div class="res-score"><span id="resScore">0</span><small>points</small></div>
+    <div class="res-grid">
+      <div><b id="resHits">0 / 0</b><span>hits / shots</span></div><div><b id="resAcc">0%</b><span>accuracy</span></div>
+      <div><b id="resLong">0 m</b><span>longest hit</span></div><div><b id="resStreak">0</b><span>best streak</span></div>
+    </div>
+    <table class="res-table"><thead><tr><th>Target</th><th>Hits</th><th>Points</th></tr></thead><tbody id="resBreakdown"></tbody></table>
+    <div id="nameEntry"></div>
+    <div class="row"><button class="big" data-act="again">Play again</button><button data-act="quit">Main menu</button></div>
+  </div></section>
+</div>
 <div id="lockHint" class="hidden"><div class="lh-box"><div class="lh-t">Click to take control</div><div class="lh-s">Mouse aims the turret · Left click fires · Esc pauses</div></div></div>
-<canvas id="turretInd" width="96" height="96"></canvas>
+<canvas id="turretInd" class="hud" width="96" height="96"></canvas>
 <div id="scope" class="hidden"><svg id="scopeSvg" xmlns="http://www.w3.org/2000/svg"></svg><div class="scope-info">SIGHT <span id="zoomVal">1×</span></div>
   <svg class="reload-ring scope-ring" viewBox="0 0 44 44"><circle class="bg" cx="22" cy="22" r="18"/><circle class="fg" cx="22" cy="22" r="18"/></svg></div>
 <div id="crosshair" class="hidden"><div class="ch-l"></div><div class="ch-r"></div><div class="ch-t"></div><div class="ch-b"></div><div class="ch-dot"></div>
   <svg class="reload-ring" viewBox="0 0 44 44"><circle class="bg" cx="22" cy="22" r="18"/><circle class="fg" cx="22" cy="22" r="18"/></svg></div>
 <div id="gunMarker" class="hidden"></div>
-<div id="scoreBox" class="hud-box"><div class="sb-score"><span class="lbl">SCORE</span> <span id="scoreVal">0</span></div><div class="sb-row"><span class="lbl">STREAK</span> <span id="streakVal">×1</span></div></div>
-<div id="hitFeed"></div>
+<div id="scoreBox" class="hud-box hud"><div class="sb-score"><span class="lbl">SCORE</span> <span id="scoreVal">0</span></div><div class="sb-row"><span class="lbl">TIME</span> <span id="timeVal">3:00</span></div><div class="sb-row"><span class="lbl">STREAK</span> <span id="streakVal">×1</span></div></div>
+<div id="hitFeed" class="hud"></div>
 <div id="floaters"></div>
 <div id="hitMarker"><i></i><i></i><i></i><i></i></div>
-<div id="rangeBox" class="hud-box">RNG <span id="rangeVal">----</span></div>
-<div id="ammoBox" class="hud-box">AMMO <span id="ammoVal">20</span></div>
-<div id="devbar"><button id="gfxBtn">Graphics: High</button>
-  <label class="dev">Sensitivity <input id="sensDev" type="range" min="0.2" max="3" step="0.05"></label>
-  <label class="dev"><input id="invDev" type="checkbox"> Invert Y</label></div>
+<div id="rangeBox" class="hud-box hud">RNG <span id="rangeVal">----</span></div>
+<div id="ammoBox" class="hud-box hud">AMMO <span id="ammoVal">20</span></div>
+
 
 <script type="module">
 import * as THREE from 'three';
@@ -956,17 +1048,6 @@ function resize() {
   camera.aspect = w / h; camera.updateProjectionMatrix();
 }
 window.addEventListener('resize', resize);
-document.getElementById('gfxBtn').addEventListener('click', () => {
-  settings.graphics = settings.graphics === 'high' ? 'low' : 'high';
-  saveSettings(); applyGraphics();
-  document.getElementById('gfxBtn').textContent = 'Graphics: ' + (settings.graphics === 'high' ? 'High' : 'Low');
-{ // temporary settings controls (moved into the Settings menu in Part 11)
-  const sens = document.getElementById('sensDev'), inv = document.getElementById('invDev');
-  if (sens) { sens.value = settings.sensitivity; sens.addEventListener('input', () => { settings.sensitivity = +sens.value; saveSettings(); }); }
-  if (inv) { inv.checked = settings.invertY; inv.addEventListener('change', () => { settings.invertY = inv.checked; saveSettings(); }); }
-}
-});
-document.getElementById('gfxBtn').textContent = 'Graphics: ' + (settings.graphics === 'high' ? 'High' : 'Low');
 
 // ============================================================================
 // CANVAS TEXTURE HELPERS
@@ -1713,7 +1794,7 @@ tank.root.rotation.y = Math.PI;                       // facing north (towards t
 // ============================================================================
 // GAME STATE (expanded into the full state machine in Part 11)
 // ============================================================================
-const game = { state: 'playing' };
+const game = { state: 'loading', mode: 'challenge', time: 0, endTimer: -1, result: null };
 const isPlaying = () => game.state === 'playing';
 
 // ============================================================================
@@ -2740,6 +2821,122 @@ systems.push({ update(dt) {
 shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
 
 // ============================================================================
+// GAME FLOW — state machine: menu → playing ⇄ paused → results → menu (Part 11)
+// ============================================================================
+const MODES = { challenge: { time: 180 }, free: { time: 0 } };
+const TYPE_NAMES = { bigBoard: 'Big board', smallBoard: 'Small board', popup: 'Pop-up', barrels: 'Barrel stack', moving: 'Moving target', drone: 'Drone dummy' };
+const DIFF_NOTES = { easy: 'Easy: predicted impact marker, no wind.', normal: 'Normal: no aiming help, no wind.', hard: 'Hard: wind drift, smaller rings, faster moving targets.' };
+const screens = {};
+for (const el of document.querySelectorAll('#screens .screen')) screens[el.id.replace('scr-', '')] = el;
+const roundEndListeners = [];
+let screenBack = 'menu';
+function setState(st) { game.state = st; document.body.dataset.state = st; }
+function showScreen(name) { for (const [k, el] of Object.entries(screens)) el.classList.toggle('hidden', k !== name); }
+function exitLock() { if (document.pointerLockElement) { try { document.exitPointerLock(); } catch (e) {} } }
+const toastEl = document.getElementById('toast');
+let toastTimer = 0;
+function toast(msg, secs = 2) { toastEl.textContent = msg; toastEl.classList.remove('hidden'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.classList.add('hidden'), secs * 1000); }
+
+function goMenu() { setState('menu'); showScreen('menu'); cam.mode = 'orbit'; cam.zoomHeld = false; exitLock(); refreshMenu(); }
+function startRound(mode) {
+  game.mode = mode; game.time = MODES[mode].time; game.endTimer = -1; game.result = null;
+  ts = createTankState(world, START.x, START.z, START.yaw);
+  aim.yaw = START.yaw; aim.pitch = 0; turretState = createTurretState(); anchor.set(0, 0, 0);
+  gun.ammo = GUN.AMMO; gun.reload = 0; gun.recoil = 0; gun.recoilV = 0; gun.unlimited = false;
+  for (const sh of shells) sh.tracer.visible = false;
+  shells.length = 0;
+  resetScore(); resetTargets(); applyDifficultyToTargets(settings.difficulty);
+  if (settings.difficulty === 'hard') { const a = Math.random() * Math.PI * 2, k = CFG.SHELL.WIND_HARD * (0.6 + Math.random() * 0.4); wind = { x: Math.cos(a) * k, z: Math.sin(a) * k, speed: k / CFG.SHELL.WIND_HARD * 9 }; }
+  else wind = null;
+  trackMarks.reset();
+  cam.mode = 'chase'; cam.zoomHeld = false;
+  setState('playing'); showScreen(null);
+  requestLock();
+  toast(mode === 'challenge' ? 'Range Challenge — 3:00, 20 shells' : 'Free Drive — refill ammo at the crate on the pad', 2.6);
+}
+function pauseGame() { if (game.state !== 'playing') return; setState('paused'); showScreen('pause'); cam.zoomHeld = false; }
+function resumeGame() { if (game.state !== 'paused') return; setState('playing'); showScreen(null); requestLock(); }
+function endRound(reason) {
+  if (game.state !== 'playing' && game.state !== 'paused') return;
+  const sc = round.score;
+  const result = { mode: game.mode, difficulty: settings.difficulty, reason, score: sc.score, shots: sc.shots, hits: sc.hits,
+    accuracy: sc.shots ? Math.round(sc.hits / sc.shots * 100) : 0, longest: Math.round(sc.longest), bestStreak: sc.bestStreak, byType: JSON.parse(JSON.stringify(sc.byType)) };
+  game.result = result;
+  setState('results'); showScreen('results'); cam.mode = 'orbit'; cam.orbitT = Math.atan2(ts.z - camera.position.z, ts.x - camera.position.x) + Math.PI; cam.zoomHeld = false;
+  exitLock();
+  const $ = id => document.getElementById(id);
+  $('resTitle').textContent = game.mode === 'free' ? 'Free Drive summary' : (reason === 'time' ? 'Time is up!' : 'Out of shells!');
+  $('resScore').textContent = String(result.score);
+  $('resHits').textContent = `${result.hits} / ${result.shots}`;
+  $('resAcc').textContent = result.accuracy + '%';
+  $('resLong').textContent = result.longest + ' m';
+  $('resStreak').textContent = String(result.bestStreak);
+  const tb = $('resBreakdown'); tb.textContent = '';
+  for (const type of Object.keys(TYPE_NAMES)) {
+    const b = result.byType[type] || { hits: 0, points: 0 };
+    const tr = document.createElement('tr');
+    for (const v of [TYPE_NAMES[type], String(b.hits), String(b.points)]) { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); }
+    tb.appendChild(tr);
+  }
+  for (const l of roundEndListeners) l(result);
+}
+
+// Menu / screen buttons (event delegation)
+document.getElementById('screens').addEventListener('click', e => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  const act = btn.dataset.act, seg = btn.parentElement && btn.parentElement.dataset.seg;
+  if (seg) { settings[seg] = btn.dataset.val; saveSettings(); if (seg === 'graphics') applyGraphics(); if (seg === 'difficulty') applyDifficultyToTargets(settings.difficulty); refreshMenu(); uiClick(); return; }
+  if (!act) return;
+  uiClick();
+  if (act === 'play') startRound('challenge');
+  else if (act === 'free') startRound('free');
+  else if (act === 'resume') resumeGame();
+  else if (act === 'restart' || act === 'again') startRound(game.mode);
+  else if (act === 'quit') goMenu();
+  else if (act === 'settings' || act === 'help' || act === 'board') { screenBack = game.state === 'paused' ? 'pause' : 'menu'; showScreen(act); refreshMenu(); }
+  else if (act === 'back') showScreen(screenBack);
+});
+function refreshMenu() {
+  for (const segEl of document.querySelectorAll('.seg[data-seg]')) for (const b of segEl.children) b.classList.toggle('on', settings[segEl.dataset.seg] === b.dataset.val);
+  document.getElementById('diffNote').textContent = DIFF_NOTES[settings.difficulty] || '';
+  setSens.value = settings.sensitivity; sensOut.textContent = (+settings.sensitivity).toFixed(2) + '×';
+  setInvert.checked = !!settings.invertY;
+  setVol.value = settings.volume; volOut.textContent = Math.round(settings.volume * 100) + '%';
+  setMute.checked = !!settings.muted;
+}
+const setSens = document.getElementById('setSens'), sensOut = document.getElementById('sensOut'), setInvert = document.getElementById('setInvert');
+const setVol = document.getElementById('setVol'), volOut = document.getElementById('volOut'), setMute = document.getElementById('setMute');
+setSens.addEventListener('input', () => { settings.sensitivity = +setSens.value; saveSettings(); refreshMenu(); });
+setInvert.addEventListener('change', () => { settings.invertY = setInvert.checked; saveSettings(); });
+setVol.addEventListener('input', () => { settings.volume = +setVol.value; saveSettings(); refreshMenu(); applyVolume(); });
+setMute.addEventListener('change', () => { settings.muted = setMute.checked; saveSettings(); applyVolume(); });
+let applyVolume = () => {};                // set by the audio system (Part 14)
+
+// Esc / pointer-lock loss pauses; Esc again resumes
+lockHandlers.push(locked => { if (!locked && game.state === 'playing') pauseGame(); });
+keyHandlers.push(code => {
+  if (code === 'Escape') { if (game.state === 'playing' && !pointer.locked) pauseGame(); else if (game.state === 'paused') resumeGame(); }
+  if (code === 'KeyM') { settings.muted = !settings.muted; saveSettings(); applyVolume(); refreshMenu(); toast(settings.muted ? 'Sound off' : 'Sound on', 1); }
+});
+
+// Round timer, end conditions, Free Drive ammo crate
+const timeEl = document.getElementById('timeVal');
+systems.push({ update(dt) {
+  if (game.state !== 'playing') return;
+  if (game.mode === 'challenge') {
+    game.time = Math.max(0, game.time - dt);
+    const outOfAmmo = gun.ammo <= 0 && shells.length === 0;
+    if (game.time <= 0) endRound('time');
+    else if (outOfAmmo) { if (game.endTimer < 0) game.endTimer = 1.5; game.endTimer -= dt; if (game.endTimer <= 0) endRound('ammo'); }
+    const m = Math.floor(Math.ceil(game.time) / 60), sec = Math.ceil(game.time) % 60, txt = `${m}:${String(sec).padStart(2, '0')}`;
+    if (timeEl.textContent !== txt) { timeEl.textContent = txt; timeEl.parentNode.classList.toggle('warn', game.time < 20); }
+  } else {
+    if (timeEl.textContent !== 'Free Drive') timeEl.textContent = 'Free Drive';
+    if (Math.hypot(ts.x - world.crate.x, ts.z - world.crate.z) < 7.5 && gun.ammo < GUN.AMMO) { gun.ammo = GUN.AMMO; toast('Ammo refilled', 1.6); sfx.clunk(); }
+  }
+} });
+
+// ============================================================================
 // MAIN LOOP
 // ============================================================================
 let lastT = performance.now(), simTime = 0;
@@ -2747,9 +2944,10 @@ const frameStats = { frames: 0, acc: 0, worst: 0 };
 function frame(now) {
   requestAnimationFrame(frame);
   const dt = Math.min(0.05, Math.max(0, (now - lastT) / 1000));
-  lastT = now; simTime += dt;
+  lastT = now; if (game.state !== 'paused') simTime += dt;
   frameStats.frames++; frameStats.acc += dt; frameStats.worst = Math.max(frameStats.worst, dt);
-  for (const s of systems) s.update(dt, simTime);
+  const sdt = game.state === 'paused' ? 0 : dt;
+  for (const s of systems) s.update(sdt, simTime);
   updateSun();
   renderer.render(scene, camera);
 }
@@ -2757,6 +2955,7 @@ function frame(now) {
 applyGraphics();
 requestAnimationFrame(frame);
 document.getElementById('loading').classList.add('gone');
+goMenu();
 
 // ============================================================================
 // TEST HOOKS (used by tests/*.cjs; harmless in normal play)
@@ -2765,6 +2964,7 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
+  startRound, endRound, pauseGame, resumeGame, goMenu, roundEndListeners, toast,
   targets, resetTargets, solveAim, applyDifficultyToTargets, round, resetScore, scoreListeners,
   // spawn a shell from `from` (default: 70 m in front of the target, towards the pad) aimed at a target's hit-part centre
   testShot(idx, from) {

@@ -19,6 +19,7 @@ const WAIT = +opt('wait', 2500);
 const SCRIPT = opt('script', null);
 const QUERY = opt('query', '');
 const GPU = opt('gpu', 'swiftshader');
+const START = opt('start', 'challenge');   // 'challenge' | 'free' | 'menu' (stay on the main menu)
 const CHROME = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.png': 'image/png', '.json': 'application/json' };
@@ -49,6 +50,7 @@ const server = http.createServer((req, res) => {
   let ready = false;
   try { await page.waitForFunction('window.__IR && window.__IR.ready', { timeout: 120000 }); ready = true; } catch (e) { errors.push('never became ready'); }
   const loadMs = Date.now() - t0;
+  if (ready && START !== 'menu') await page.evaluate(m => window.__IR.startRound(m), START).catch(e => errors.push('startRound: ' + e.message));
   await new Promise(r => setTimeout(r, WAIT));
   let result = null;
   if (SCRIPT && ready) {
