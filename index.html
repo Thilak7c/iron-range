@@ -62,6 +62,20 @@
   .reload-ring.ready .fg { stroke: rgba(127,224,138,0.75); }
   #crosshair .reload-ring { background: none; box-shadow: none; }
   .scope-ring { left: calc(50% - 40px); top: calc(50% - 40px); width: 80px; height: 80px; }
+  #scoreBox { left: 14px; top: 14px; min-width: 190px; }
+  #scoreBox .sb-score { font-size: 26px; } #scoreBox .sb-row { font-size: 13px; margin-top: 2px; color: var(--accent); }
+  .lbl { color: var(--dim); font-size: 12px; letter-spacing: .12em; }
+  #hitFeed { position: fixed; right: 14px; top: 250px; z-index: 4; width: 330px; display: flex; flex-direction: column; gap: 4px; pointer-events: none; }
+  .feed-row { padding: 5px 10px; border-radius: 6px; background: var(--hud); border-left: 3px solid var(--good); font: 12px var(--mono); color: var(--ink); transition: opacity 1s; }
+  .feed-row b { color: var(--good); font-size: 14px; } .feed-row.old { opacity: 0.45; }
+  #floaters { position: fixed; inset: 0; z-index: 5; pointer-events: none; overflow: hidden; }
+  .floater { position: absolute; left: 0; top: 0; white-space: nowrap; font: 800 20px var(--sans); color: #fff6d6; text-shadow: 0 2px 6px rgba(0,0,0,0.85), 0 0 2px #000; }
+  #hitMarker { position: fixed; left: 50%; top: 50%; width: 0; height: 0; z-index: 4; pointer-events: none; opacity: 0; }
+  #hitMarker i { position: absolute; width: 12px; height: 3px; background: #ffde59; box-shadow: 0 0 4px #000; left: -6px; top: -1.5px; }
+  #hitMarker i:nth-child(1) { transform: rotate(45deg) translateX(14px); } #hitMarker i:nth-child(2) { transform: rotate(135deg) translateX(14px); }
+  #hitMarker i:nth-child(3) { transform: rotate(225deg) translateX(14px); } #hitMarker i:nth-child(4) { transform: rotate(315deg) translateX(14px); }
+  #hitMarker.show { animation: hm .45s ease-out; }
+  @keyframes hm { 0% { opacity: 1; transform: scale(1.4); } 100% { opacity: 0; transform: scale(1); } }
   .toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 6; padding: 10px 22px; border-radius: 8px;
     background: var(--hud-strong); border: 1px solid var(--accent); color: var(--accent); font: 700 18px var(--sans); letter-spacing: .08em; pointer-events: none; }
 </style>
@@ -83,6 +97,10 @@
 <div id="crosshair" class="hidden"><div class="ch-l"></div><div class="ch-r"></div><div class="ch-t"></div><div class="ch-b"></div><div class="ch-dot"></div>
   <svg class="reload-ring" viewBox="0 0 44 44"><circle class="bg" cx="22" cy="22" r="18"/><circle class="fg" cx="22" cy="22" r="18"/></svg></div>
 <div id="gunMarker" class="hidden"></div>
+<div id="scoreBox" class="hud-box"><div class="sb-score"><span class="lbl">SCORE</span> <span id="scoreVal">0</span></div><div class="sb-row"><span class="lbl">STREAK</span> <span id="streakVal">×1</span></div></div>
+<div id="hitFeed"></div>
+<div id="floaters"></div>
+<div id="hitMarker"><i></i><i></i><i></i><i></i></div>
 <div id="rangeBox" class="hud-box">RNG <span id="rangeVal">----</span></div>
 <div id="ammoBox" class="hud-box">AMMO <span id="ammoVal">20</span></div>
 <div id="devbar"><button id="gfxBtn">Graphics: High</button>
@@ -149,6 +167,11 @@ const CFG = {
     MOVING_SPEED: 4, MOVING_SPEED_HARD: 6.5,   // m/s along the rail
     DRONE_SPEED: 8, DRONE_SPEED_HARD: 11,
     DRONE_HIT_RADIUS: 1.3,
+  },
+  SCORING: {
+    DIST_DIV: 500,                 // distance bonus: × (1 + distance / 500)
+    STREAK: [1, 1, 1.2, 1.5, 2],   // multiplier by hits in a row (index = streak, capped at 4)
+    FIRST_SHOT_BONUS: 50,          // first shell of the round hits
   },
   GRAVITY: 9.81,
   SOUND_SPEED: 343,          // m/s — impact sounds are delayed by distance
@@ -783,10 +806,37 @@ function elevationForRange(R, h0 = 0) {
   return (lo + hi) / 2;
 }
 
+// ---------------------------------------------------------------------------
+// SCORING — base points × distance bonus × streak bonus (+ first-shot bonus)
+// ---------------------------------------------------------------------------
+function createScore() { return { score: 0, shots: 0, hits: 0, streak: 0, bestStreak: 0, longest: 0, byType: {} }; }
+function streakMultiplier(streak) { const S = CFG.SCORING.STREAK; return S[Math.min(streak, S.length - 1)]; }
+// r = { hit, base, type, label, dist, shotIndex } -> { points, distMult, streakMult, firstShot }
+function scoreShot(sc, r) {
+  sc.shots++;
+  if (!r.hit) { sc.streak = 0; return { points: 0, miss: true }; }
+  sc.hits++; sc.streak++; sc.bestStreak = Math.max(sc.bestStreak, sc.streak);
+  const distMult = 1 + r.dist / CFG.SCORING.DIST_DIV, streakMult = streakMultiplier(sc.streak);
+  const firstShot = r.shotIndex === 1, bonus = firstShot ? CFG.SCORING.FIRST_SHOT_BONUS : 0;
+  const points = Math.round(r.base * distMult * streakMult) + bonus;
+  sc.score += points;
+  sc.longest = Math.max(sc.longest, r.dist);
+  const bt = sc.byType[r.type] || (sc.byType[r.type] = { hits: 0, points: 0 });
+  bt.hits++; bt.points += points;
+  return { points, distMult, streakMult, firstShot, bonus };
+}
+function hitText(res, r) {
+  const parts = [`${r.label} ${Math.round(r.dist)} m ×${res.distMult.toFixed(2)}`];
+  if (res.streakMult > 1) parts.push(`streak ×${res.streakMult}`);
+  if (res.firstShot) parts.push(`first shot +${res.bonus}`);
+  return `+${res.points} (${parts.join(' · ')})`;
+}
+
 const __core = { CFG, clamp, lerp, smoothstep, DEG, wrapAngle, mulberry32, makeNoise2D, sampleCurve, buildLayout, buildWorld, applyWorldEdge, segDist, makeColliderGrid,
   approach, createTankState, tankContactHeights, tankPlaneY, settleTank, stepTank, createTurretState, stepTurret,
   raycastTerrain, createShell, stepShell, simulateShell, elevationForRange,
-  addTargetColliders, dronePosition, boardRingScore, solveAim };
+  addTargetColliders, dronePosition, boardRingScore, solveAim,
+  createScore, streakMultiplier, scoreShot, hitText };
 /* @core-end */
 
 // ============================================================================
@@ -2626,6 +2676,67 @@ function updateTargets(dt, t) {
 systems.push({ update: updateTargets });
 function resetTargets() { for (const tg of targets) tg.reset(); popDirector.next = 1.5; barrelMesh.instanceMatrix.needsUpdate = true; }
 
+// ============================================================================
+// SCORING — points per hit, floating text, hit marker, hit feed, score ticker (Part 10)
+// ============================================================================
+const round = { score: createScore(), shotIndex: 0, shown: 0 };
+const hud = {
+  score: document.getElementById('scoreVal'), streak: document.getElementById('streakVal'),
+  feed: document.getElementById('hitFeed'), floaters: document.getElementById('floaters'), marker: document.getElementById('hitMarker'),
+};
+const scoreListeners = [];               // (result) => {} — game flow / bot hooks
+shotListeners.push(e => {
+  if (e.type === 'fired') { e.shell.roundShot = ++round.shotIndex; return; }
+  const hit = e.type === 'hit';
+  const r = hit ? { hit: true, base: e.hit.info.base, type: e.hit.target.type, label: e.hit.info.label, dist: e.dist, shotIndex: e.shell.roundShot }
+                : { hit: false, shotIndex: e.shell.roundShot };
+  const res = scoreShot(round.score, r);
+  if (hit) {
+    const text = hitText(res, r);
+    showFloater(text, e.point);
+    addFeed(text, res.points);
+    flashHitMarker();
+    sfx.ding(e.dist / CFG.SOUND_SPEED);
+  }
+  for (const l of scoreListeners) l({ r, res, event: e });
+});
+function showFloater(text, p) {
+  const el = document.createElement('div');
+  el.className = 'floater'; el.textContent = text;          // textContent only — never raw HTML
+  hud.floaters.appendChild(el);
+  const born = performance.now(), pos = p.clone();
+  (function tick() {
+    const age = (performance.now() - born) / 1000;
+    if (age > 2.2 || !el.isConnected) { el.remove(); return; }
+    _a.copy(pos).project(camera);
+    const w = window.innerWidth, h = window.innerHeight;
+    const x = clamp((_a.x * 0.5 + 0.5) * w, 120, w - 120), y = clamp((-_a.y * 0.5 + 0.5) * h, 80, h - 80) - age * 40 - 30;
+    el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+    el.style.opacity = String(age < 1.6 ? 1 : 1 - (age - 1.6) / 0.6);
+    requestAnimationFrame(tick);
+  })();
+}
+function addFeed(text, points) {
+  const row = document.createElement('div');
+  row.className = 'feed-row';
+  const pts = document.createElement('b'); pts.textContent = '+' + points;
+  const rest = document.createElement('span'); rest.textContent = ' ' + text.replace(/^\+\d+\s*/, '');
+  row.append(pts, rest);
+  hud.feed.prepend(row);
+  while (hud.feed.children.length > 5) hud.feed.lastChild.remove();
+  setTimeout(() => row.classList.add('old'), 6000);
+}
+function flashHitMarker() { hud.marker.classList.remove('show'); void hud.marker.offsetWidth; hud.marker.classList.add('show'); }
+function resetScore() { round.score = createScore(); round.shotIndex = 0; round.shown = 0; hud.feed.textContent = ''; hud.score.textContent = '0'; }
+systems.push({ update(dt) {
+  // the shown score ticks up towards the real score
+  const target = round.score.score;
+  if (round.shown !== target) { round.shown = round.shown < target ? Math.min(target, round.shown + Math.max(1, (target - round.shown) * dt * 6)) : target; hud.score.textContent = String(Math.floor(round.shown)); }
+  const m = streakMultiplier(round.score.streak + 1);
+  const st = round.score.streak > 0 ? `×${m} next · ${round.score.streak} in a row` : '×1';
+  if (hud.streak.textContent !== st) hud.streak.textContent = st;
+} });
+
 shadowFocus.set(world.pad.x, world.pad.y, world.pad.z);
 
 // ============================================================================
@@ -2654,7 +2765,7 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
-  targets, resetTargets, solveAim, applyDifficultyToTargets,
+  targets, resetTargets, solveAim, applyDifficultyToTargets, round, resetScore, scoreListeners,
   // spawn a shell from `from` (default: 70 m in front of the target, towards the pad) aimed at a target's hit-part centre
   testShot(idx, from) {
     const tg = targets[idx]; tg.group.updateMatrixWorld(true);

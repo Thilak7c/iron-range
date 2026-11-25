@@ -242,6 +242,31 @@ if (section('targets')) {
   check('Hard shrinks the inner rings', rs('bigBoard', 0.55, 'hard') === 25 && rs('bigBoard', 0.55, 'normal') === 50);
 }
 
+// ---------------------------------------------------------------------------
+// Scoring
+// ---------------------------------------------------------------------------
+if (section('scoring')) {
+  const sc = core.createScore();
+  let r = core.scoreShot(sc, { hit: true, base: 50, type: 'bigBoard', label: 'Centre!', dist: 800, shotIndex: 1 });
+  check('distance bonus: 800 m earns ×2.6', Math.abs(r.distMult - 2.6) < 1e-9, r.distMult);
+  check('first shot hit: 50 × 2.6 + 50 first-shot bonus = 180', r.points === 180, r.points);
+  r = core.scoreShot(sc, { hit: true, base: 100, type: 'smallBoard', label: 'Centre!', dist: 500, shotIndex: 2 });
+  check('2nd hit in a row: ×1.2 streak (100 × 2 × 1.2 = 240)', r.points === 240 && r.streakMult === 1.2, r);
+  r = core.scoreShot(sc, { hit: true, base: 75, type: 'popup', label: 'Pop-up', dist: 0, shotIndex: 3 });
+  check('3rd hit in a row: ×1.5', r.streakMult === 1.5 && r.points === 113, r);
+  r = core.scoreShot(sc, { hit: true, base: 40, type: 'barrels', label: 'Barrels', dist: 0, shotIndex: 4 });
+  const r5 = core.scoreShot(sc, { hit: true, base: 40, type: 'barrels', label: 'Barrels', dist: 0, shotIndex: 5 });
+  check('4th+ hit: ×2 (capped)', r.streakMult === 2 && r5.streakMult === 2, [r.streakMult, r5.streakMult]);
+  core.scoreShot(sc, { hit: false, shotIndex: 6 });
+  r = core.scoreShot(sc, { hit: true, base: 200, type: 'drone', label: 'Drone', dist: 250, shotIndex: 7 });
+  check('a miss resets the streak', r.streakMult === 1 && r.points === 300, r);
+  check('totals: shots / hits / best streak / longest / by type', sc.shots === 7 && sc.hits === 6 && sc.bestStreak === 5 && sc.longest === 800 && sc.byType.barrels.hits === 2, { shots: sc.shots, hits: sc.hits, best: sc.bestStreak, longest: sc.longest });
+  const sc2 = core.createScore(); core.scoreShot(sc2, { hit: false, shotIndex: 1 });
+  r = core.scoreShot(sc2, { hit: true, base: 10, type: 'bigBoard', label: 'Outer', dist: 100, shotIndex: 2 });
+  check('no first-shot bonus when the first shell missed', !r.firstShot && r.points === 12, r.points);
+  check('floating text format', core.hitText({ points: 122, distMult: 2.04, streakMult: 1.2, firstShot: false }, { label: 'Centre!', dist: 520 }) === '+122 (Centre! 520 m ×2.04 · streak ×1.2)');
+}
+
 module.exports = { core, world, check, results, ballisticsTable, get fails() { return fails; } };
 if (require.main === module) {
   console.log(`\n${results.length - fails}/${results.length} checks passed`);
