@@ -267,6 +267,44 @@ if (section('scoring')) {
   check('floating text format', core.hitText({ points: 122, distMult: 2.04, streakMult: 1.2, firstShot: false }, { label: 'Centre!', dist: 520 }) === '+122 (Centre! 520 m ×2.04 · streak ×1.2)');
 }
 
+// ---------------------------------------------------------------------------
+// Leaderboard
+// ---------------------------------------------------------------------------
+if (section('leaderboard')) {
+  const S = core.sanitizeName;
+  check('names: trimmed, max 12 chars', S('   Ace Gunner 4000 extra  ') === 'Ace Gunner 4', S('   Ace Gunner 4000 extra  '));
+  check('names: HTML / symbols stripped', S('<img src=x onerror=alert(1)>') === 'img srcx onerroralert1' .slice(0, 12).trim() && !/[<>="()]/.test(S('<b>"x"</b>')), S('<img src=x onerror=alert(1)>'));
+  check('names: spaces collapsed, accents kept, emoji removed', S('  Zoë   la  Fée 🚀 ') === 'Zoë la Fée', S('  Zoë   la  Fée 🚀 '));
+  check('names: empty / null -> ""', S('') === '' && S(null) === '' && S('!!!') === '');
+  const mkStore = () => { const m = new Map(); return { getItem: k => m.has(k) ? m.get(k) : null, setItem: (k, v) => m.set(k, String(v)), removeItem: k => m.delete(k), m }; };
+  const st = mkStore(); let b = core.createLeaderboardStore(st);
+  check('store: persistent with working storage', b.persistent === true);
+  for (let i = 1; i <= 12; i++) b.add('normal', { name: 'P' + i, score: i * 100, accuracy: 50, longest: 300, date: '2026-11-25', id: 'id' + i });
+  let L = b.list('normal');
+  check('top 10 kept, sorted high to low', L.length === 10 && L[0].score === 1200 && L[9].score === 300, L.map(e => e.score).join(','));
+  check('qualifies: 250 no, 350 yes, 0 never', !b.qualifies('normal', 250) && b.qualifies('normal', 350) && !b.qualifies('easy', 0));
+  const r = b.add('normal', { name: 'Tie', score: 1200, accuracy: 1, longest: 1, date: '2026-11-25', id: 'tie' });
+  check('tie goes below the existing entry (rank 2)', r.rank === 1, r.rank);
+  check('difficulties are separate', b.list('easy').length === 0 && b.list('hard').length === 0);
+  b = core.createLeaderboardStore(st);
+  check('saved across a reload (re-created store reads storage)', b.list('normal').length === 10 && b.list('normal')[0].name === 'P12');
+  st.setItem(core.LB_KEY, JSON.stringify({ normal: [{ name: '<script>x</script>', score: 5e3, accuracy: 900, longest: -5, date: '<b>', id: '"><' }, { bogus: 1 }], hard: 'nope' }));
+  b = core.createLeaderboardStore(st); L = b.list('normal');
+  check('tampered storage is cleaned', L.length === 1 && L[0].name === 'scriptxscrip' && L[0].accuracy === 100 && L[0].longest === 0 && L[0].date === '' && b.list('hard').length === 0, L[0]);
+  st.setItem(core.LB_KEY, '{not json'); b = core.createLeaderboardStore(st);
+  check('corrupt JSON -> fresh empty board, still saving, no throw', b.persistent === true && b.list('normal').length === 0);
+  const broken = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); }, removeItem() { throw new Error('denied'); } };
+  b = core.createLeaderboardStore(broken);
+  const r2 = b.add('easy', { name: 'Mem', score: 10, accuracy: 0, longest: 0, date: '', id: 'm' });
+  check('storage throws -> in-memory board still works', b.persistent === false && r2.rank === 0 && b.list('easy').length === 1);
+  b = core.createLeaderboardStore(null); check('no storage at all -> in-memory', b.persistent === false);
+  const quota = mkStore(); b = core.createLeaderboardStore(quota); quota.setItem = () => { throw new Error('QuotaExceeded'); };
+  b.add('hard', { name: 'Q', score: 5, accuracy: 0, longest: 0, date: '', id: 'q' });
+  check('write failure mid-game switches to memory mode', b.persistent === false && b.list('hard').length === 1);
+  b = core.createLeaderboardStore(st); b.add('easy', { name: 'X', score: 1, accuracy: 0, longest: 0, date: '', id: 'x' }); b.clear();
+  check('clear empties every difficulty', ['easy', 'normal', 'hard'].every(d => b.list(d).length === 0) && core.createLeaderboardStore(st).list('easy').length === 0);
+}
+
 module.exports = { core, world, check, results, ballisticsTable, get fails() { return fails; } };
 if (require.main === module) {
   console.log(`\n${results.length - fails}/${results.length} checks passed`);

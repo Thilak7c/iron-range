@@ -110,6 +110,27 @@
   .res-table { width: 100%; border-collapse: collapse; font-size: 14px; }
   .res-table th, .res-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); } .res-table th { color: var(--dim); font-weight: 600; }
   @media (max-width: 640px) { .res-grid { grid-template-columns: repeat(2, 1fr); } .panel h1 { font-size: 34px; } }
+  .lb { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .lb th, .lb td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  .lb th { color: var(--dim); font-weight: 600; font-size: 12px; letter-spacing: .06em; }
+  .lb td.num, .lb th.num { text-align: right; font-family: var(--mono); }
+  .lb td.name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+  .lb tr.me td { background: rgba(242,179,61,0.18); color: var(--accent); font-weight: 700; }
+  .lb tr.me td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+  .lb-empty { color: var(--dim); padding: 18px 4px; text-align: center; }
+  #boardTabs button[data-diff].on { background: rgba(242,179,61,0.22); color: var(--accent); }
+  #tabBoard { position: fixed; inset: 0; z-index: 15; display: grid; place-items: center; background: rgba(6,10,7,0.45); pointer-events: none; padding: 16px; }
+  .name-entry { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 10px; background: rgba(242,179,61,0.08); }
+  .name-entry input { flex: 1; min-width: 160px; padding: 10px 12px; font: 700 16px var(--sans); background: #0c110d; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; }
+  .name-entry button { width: auto; } .name-entry .lbl2 { width: 100%; font-size: 14px; } .name-entry small { color: var(--dim); }
+  button.danger { border-color: #b4503c; color: #ffb4a3; } button.danger:hover { background: rgba(180,80,60,0.25); }
+  .confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid #b4503c; border-radius: 8px; background: rgba(180,80,60,0.1); }
+  #celebrate { position: fixed; left: 50%; top: 1.5%; transform: translateX(-50%); z-index: 30; text-align: center; pointer-events: none; animation: cel 3.2s ease-out forwards; }
+  #celebrate .cel-t { font: 900 44px var(--sans); letter-spacing: .1em; color: var(--accent); text-shadow: 0 0 24px rgba(242,179,61,0.7), 0 4px 10px #000; }
+  #celebrate .cel-s { font: 700 18px var(--sans); color: var(--ink); text-shadow: 0 2px 6px #000; }
+  @keyframes cel { 0% { opacity: 0; transform: translateX(-50%) scale(0.6); } 12% { opacity: 1; transform: translateX(-50%) scale(1.12); } 22% { transform: translateX(-50%) scale(1); } 80% { opacity: 1; } 100% { opacity: 0; } }
+  .confetti { position: fixed; top: -12px; width: 9px; height: 14px; z-index: 29; pointer-events: none; animation: fall linear forwards; }
+  @keyframes fall { to { transform: translateY(110vh) rotate(720deg); } }
   .toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 6; padding: 10px 22px; border-radius: 8px;
     background: var(--hud-strong); border: 1px solid var(--accent); color: var(--accent); font: 700 18px var(--sans); letter-spacing: .08em; pointer-events: none; }
 </style>
@@ -125,6 +146,8 @@
 <div id="loading"><div><div class="t">IRON RANGE</div><div class="s" id="loadMsg">Building the range…</div></div></div>
 <div id="edgeMsg" class="toast hidden">Edge of the range</div>
 <div id="toast" class="toast hidden"></div>
+<div id="tabBoard" class="hidden"><div class="panel wide"><h2>Leaderboard · <span id="tabDiff"></span></h2><div id="tabBody"></div><p class="note">Release Tab to return</p></div></div>
+<div id="celebrate" class="hidden"><div class="cel-t">NEW BEST!</div><div class="cel-s">First place on the leaderboard</div></div>
 <div id="screens">
   <section id="scr-menu" class="screen hidden"><div class="panel">
     <h1>IRON RANGE</h1><div class="sub">Target practice with the <b>Ranger</b></div>
@@ -149,7 +172,8 @@
     <div class="field"><span>Graphics</span><div class="seg" data-seg="graphics"><button data-val="high">High</button><button data-val="low">Low</button></div></div>
     <label class="field"><span>Master volume <b id="volOut"></b></span><input type="range" id="setVol" min="0" max="1" step="0.05"></label>
     <label class="field check"><input type="checkbox" id="setMute"> <span>Mute (M)</span></label>
-    <div class="field" id="clearBox"></div>
+    <div class="field" id="clearBox"><button id="clearBtn" class="danger">Clear leaderboard…</button>
+      <div id="clearConfirm" class="confirm hidden"><span>Delete all saved scores (every difficulty)?</span><div class="row"><button id="clearYes" class="danger">Yes, clear</button><button id="clearNo">Cancel</button></div></div></div>
     <button data-act="back">Back</button>
   </div></section>
   <section id="scr-help" class="screen hidden"><div class="panel wide">
@@ -170,6 +194,13 @@
         <li>Far targets need a higher aim: use the sight's range marks (2 = 200 m … 8 = 800 m) and the rangefinder.</li>
       </ul>
     </div>
+    <button data-act="back">Back</button>
+  </div></section>
+  <section id="scr-board" class="screen hidden"><div class="panel wide">
+    <h2>Leaderboard</h2>
+    <div class="seg" id="boardTabs"><button data-diff="easy">Easy</button><button data-diff="normal">Normal</button><button data-diff="hard">Hard</button></div>
+    <div id="boardBody"></div>
+    <p class="note" id="boardNote">Scores are saved in this browser only.</p>
     <button data-act="back">Back</button>
   </div></section>
   <section id="scr-results" class="screen hidden"><div class="panel wide">
@@ -193,7 +224,7 @@
 <div id="gunMarker" class="hidden"></div>
 <div id="scoreBox" class="hud-box hud"><div class="sb-score"><span class="lbl">SCORE</span> <span id="scoreVal">0</span></div><div class="sb-row"><span class="lbl">TIME</span> <span id="timeVal">3:00</span></div><div class="sb-row"><span class="lbl">STREAK</span> <span id="streakVal">×1</span></div></div>
 <div id="hitFeed" class="hud"></div>
-<div id="floaters"></div>
+<div id="floaters" class="hud"></div>
 <div id="hitMarker"><i></i><i></i><i></i><i></i></div>
 <div id="rangeBox" class="hud-box hud">RNG <span id="rangeVal">----</span></div>
 <div id="ammoBox" class="hud-box hud">AMMO <span id="ammoVal">20</span></div>
@@ -924,11 +955,75 @@ function hitText(res, r) {
   return `+${res.points} (${parts.join(' · ')})`;
 }
 
+// ---------------------------------------------------------------------------
+// LEADERBOARD — top 10 per difficulty; storage is injected so Node can test it
+// ---------------------------------------------------------------------------
+const LB_KEY = 'ironRange.leaderboard.v1', LB_SIZE = 10, NAME_MAX = 12;
+// Letters (any alphabet), digits and single spaces only; trimmed; max 12 characters.
+function sanitizeName(raw) {
+  let n = String(raw == null ? '' : raw).normalize('NFC').replace(/[^\p{L}\p{N} ]+/gu, '').replace(/ +/g, ' ').trim();
+  n = Array.from(n).slice(0, NAME_MAX).join('').trim();
+  return n;
+}
+// Rank (0-based) a score would get, or -1 if it doesn't make the top 10. Ties go below existing entries.
+function leaderboardRank(list, score) {
+  if (!(score > 0)) return -1;
+  let i = 0; while (i < list.length && list[i].score >= score) i++;
+  return i < LB_SIZE ? i : -1;
+}
+function insertEntry(list, entry) {
+  const rank = leaderboardRank(list, entry.score);
+  if (rank < 0) return { list: list.slice(), rank };
+  const out = list.slice(); out.splice(rank, 0, entry); out.length = Math.min(out.length, LB_SIZE);
+  return { list: out, rank };
+}
+// Validate whatever came out of storage (could be tampered with / old format).
+function cleanBoard(data) {
+  const out = { easy: [], normal: [], hard: [] };
+  if (!data || typeof data !== 'object') return out;
+  for (const d of Object.keys(out)) {
+    const arr = Array.isArray(data[d]) ? data[d] : [];
+    out[d] = arr.filter(e => e && typeof e === 'object' && Number.isFinite(e.score))
+      .map(e => ({ name: sanitizeName(e.name) || 'Ranger', score: Math.max(0, Math.round(e.score)), accuracy: clamp(Math.round(+e.accuracy || 0), 0, 100),
+        longest: Math.max(0, Math.round(+e.longest || 0)), date: String(e.date || '').replace(/[^0-9-]/g, '').slice(0, 10), id: String(e.id || '').replace(/[^\w-]/g, '').slice(0, 24) }))
+      .sort((a, b) => b.score - a.score).slice(0, LB_SIZE);
+  }
+  return out;
+}
+// storage: something with getItem/setItem/removeItem (localStorage) — any of them may throw.
+function createLeaderboardStore(storage) {
+  let persistent = true, mem = cleanBoard(null);
+  try {
+    if (!storage) throw new Error('no storage');
+    const probe = '__ironRange_probe'; storage.setItem(probe, '1'); storage.removeItem(probe);
+    const raw = storage.getItem(LB_KEY);
+    let parsed = null; try { parsed = raw ? JSON.parse(raw) : null; } catch (e) { parsed = null; }   // corrupt data -> start fresh
+    mem = cleanBoard(parsed);
+  } catch (e) { persistent = false; }
+  function write() {
+    if (!persistent) return false;
+    try { storage.setItem(LB_KEY, JSON.stringify(mem)); return true; } catch (e) { persistent = false; return false; }
+  }
+  return {
+    get persistent() { return persistent; },
+    list(diff) { return (mem[diff] || []).slice(); },
+    qualifies(diff, score) { return leaderboardRank(mem[diff] || [], score) >= 0; },
+    add(diff, e) {
+      const entry = { name: sanitizeName(e.name) || 'Ranger', score: Math.round(e.score), accuracy: Math.round(e.accuracy), longest: Math.round(e.longest), date: e.date, id: e.id };
+      const r = insertEntry(mem[diff] || [], entry);
+      if (r.rank >= 0) { mem[diff] = r.list; write(); }
+      return { rank: r.rank, entry };
+    },
+    clear() { mem = cleanBoard(null); if (persistent) { try { storage.removeItem(LB_KEY); } catch (e) { persistent = false; } } },
+  };
+}
+
 const __core = { CFG, clamp, lerp, smoothstep, DEG, wrapAngle, mulberry32, makeNoise2D, sampleCurve, buildLayout, buildWorld, applyWorldEdge, segDist, makeColliderGrid,
   approach, createTankState, tankContactHeights, tankPlaneY, settleTank, stepTank, createTurretState, stepTurret,
   raycastTerrain, createShell, stepShell, simulateShell, elevationForRange,
   addTargetColliders, dronePosition, boardRingScore, solveAim,
-  createScore, streakMultiplier, scoreShot, hitText };
+  createScore, streakMultiplier, scoreShot, hitText,
+  sanitizeName, leaderboardRank, insertEntry, cleanBoard, createLeaderboardStore, LB_KEY, LB_SIZE };
 /* @core-end */
 
 // ============================================================================
@@ -2937,6 +3032,118 @@ systems.push({ update(dt) {
 } });
 
 // ============================================================================
+// LEADERBOARD — results name entry, board screen, Tab overlay, clear (Part 12)
+// ============================================================================
+const board = createLeaderboardStore((() => { try { return window.localStorage; } catch (e) { return null; } })());
+const lbView = { diff: settings.difficulty, highlight: null };   // highlight = { diff, id }
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+// Builds the table with DOM nodes + textContent only (names are never parsed as HTML).
+function renderBoard(container, diff) {
+  container.textContent = '';
+  const list = board.list(diff);
+  if (!list.length) { container.appendChild(el('div', 'lb-empty', 'No scores yet on ' + diff[0].toUpperCase() + diff.slice(1) + '. Play a Range Challenge!')); return; }
+  const t = el('table', 'lb'), head = el('tr');
+  for (const [h, c] of [['#', 'num'], ['Name', ''], ['Score', 'num'], ['Accuracy', 'num'], ['Longest hit', 'num'], ['Date', '']]) head.appendChild(el('th', c, h));
+  t.appendChild(el('thead')).appendChild(head);
+  const tb = t.appendChild(el('tbody'));
+  list.forEach((e, i) => {
+    const tr = el('tr', lbView.highlight && lbView.highlight.diff === diff && lbView.highlight.id === e.id ? 'me' : '');
+    tr.append(el('td', 'num', String(i + 1)), el('td', 'name', e.name), el('td', 'num', String(e.score)), el('td', 'num', e.accuracy + '%'), el('td', 'num', e.longest + ' m'), el('td', '', e.date));
+    tb.appendChild(tr);
+  });
+  container.appendChild(t);
+}
+function boardNote() {
+  return board.persistent ? 'Top 10 per difficulty, saved in this browser only.' : '⚠ Browser storage is unavailable — scores are kept only until this page is closed.';
+}
+function showBoardScreen(diff) {
+  lbView.diff = diff || lbView.diff;
+  for (const b of document.querySelectorAll('#boardTabs button')) b.classList.toggle('on', b.dataset.diff === lbView.diff);
+  renderBoard(document.getElementById('boardBody'), lbView.diff);
+  document.getElementById('boardNote').textContent = boardNote();
+}
+document.getElementById('boardTabs').addEventListener('click', e => { const b = e.target.closest('button[data-diff]'); if (b) { uiClick(); showBoardScreen(b.dataset.diff); } });
+// open the board screen on the current difficulty
+document.querySelector('#scr-menu [data-act="board"]').addEventListener('click', () => showBoardScreen(settings.difficulty));
+
+// Tab overlay while playing (hold to show)
+const tabBoard = document.getElementById('tabBoard');
+keyHandlers.push(code => {
+  if (code !== 'Tab' || (game.state !== 'playing' && game.state !== 'paused')) return;
+  document.getElementById('tabDiff').textContent = settings.difficulty[0].toUpperCase() + settings.difficulty.slice(1);
+  renderBoard(document.getElementById('tabBody'), settings.difficulty);
+  tabBoard.classList.remove('hidden');
+});
+window.addEventListener('keyup', e => { if (e.code === 'Tab') tabBoard.classList.add('hidden'); });
+window.addEventListener('blur', () => tabBoard.classList.add('hidden'));
+
+// Name entry on the results screen (Range Challenge only)
+const nameEntry = document.getElementById('nameEntry');
+let lastName = (loadJSON('ironRange.lastName') || '');
+if (typeof lastName !== 'string') lastName = '';
+roundEndListeners.push(result => {
+  tabBoard.classList.add('hidden');
+  nameEntry.textContent = '';
+  if (result.mode !== 'challenge') { nameEntry.appendChild(el('p', 'note', 'Free Drive scores are not saved to the leaderboard.')); return; }
+  if (!board.qualifies(result.difficulty, result.score)) {
+    nameEntry.appendChild(el('p', 'note', result.score > 0 ? 'Not quite in the top 10 this time — have another go!' : 'Score some points to get on the leaderboard.'));
+    return;
+  }
+  const wrap = el('form', 'name-entry');
+  const rank = leaderboardRank(board.list(result.difficulty), result.score) + 1;
+  wrap.appendChild(el('div', 'lbl2', `You made the ${result.difficulty} top 10 — rank #${rank}! Enter your name:`));
+  const input = el('input'); input.maxLength = 12; input.placeholder = 'Your name'; input.autocomplete = 'off'; input.spellcheck = false; input.value = sanitizeName(lastName);
+  // live filter: drop disallowed characters as they are typed (full sanitise again on save)
+  input.addEventListener('input', () => { const c = Array.from(input.value.normalize('NFC').replace(/[^\p{L}\p{N} ]+/gu, '').replace(/ +/g, ' ').replace(/^ /, '')).slice(0, 12).join(''); if (input.value !== c) input.value = c; });
+  const save = el('button', 'big', 'Save score'); save.type = 'submit';
+  const hint = el('small', '', 'Letters, numbers and spaces, max 12.');
+  wrap.append(input, save, hint);
+  wrap.addEventListener('submit', ev => {
+    ev.preventDefault();
+    const name = sanitizeName(input.value) || 'Ranger';
+    const id = Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+    const d = new Date(), date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const r = board.add(result.difficulty, { name, score: result.score, accuracy: result.accuracy, longest: result.longest, date, id });
+    lastName = name; saveJSON('ironRange.lastName', name);
+    uiClick();
+    nameEntry.textContent = '';
+    if (r.rank < 0) { nameEntry.appendChild(el('p', 'note', 'Could not save the score.')); return; }
+    lbView.highlight = { diff: result.difficulty, id };
+    const holder = el('div'); nameEntry.appendChild(holder); renderBoard(holder, result.difficulty);
+    nameEntry.appendChild(el('p', 'note', boardNote()));
+    result.savedRank = r.rank + 1;
+    if (r.rank === 0) celebrate();
+  });
+  nameEntry.appendChild(wrap);
+  setTimeout(() => { try { input.focus(); input.select(); } catch (e) {} }, 50);
+});
+// keys typed into the name box shouldn't drive the tank / trigger shortcuts
+nameEntry.addEventListener('keydown', e => e.stopPropagation());
+function celebrate() {
+  const c = document.getElementById('celebrate');
+  c.classList.add('hidden'); void c.offsetWidth; c.classList.remove('hidden');
+  const cols = ['#f2b33d', '#e2502c', '#efe7d4', '#7fd36b', '#59b7ff'];
+  for (let k = 0; k < 70; k++) {
+    const p = el('div', 'confetti'); p.style.left = Math.random() * 100 + 'vw'; p.style.background = cols[k % cols.length];
+    p.style.animationDuration = 2.2 + Math.random() * 2.2 + 's'; p.style.animationDelay = Math.random() * 0.6 + 's';
+    document.body.appendChild(p); setTimeout(() => p.remove(), 5200);
+  }
+  sfx.fanfare && sfx.fanfare();
+  setTimeout(() => c.classList.add('hidden'), 3300);
+}
+
+// Clear button with an in-game confirm step
+const clearBtn = document.getElementById('clearBtn'), clearConfirm = document.getElementById('clearConfirm');
+clearBtn.addEventListener('click', () => { uiClick(); clearConfirm.classList.remove('hidden'); clearBtn.classList.add('hidden'); });
+document.getElementById('clearNo').addEventListener('click', () => { uiClick(); clearConfirm.classList.add('hidden'); clearBtn.classList.remove('hidden'); });
+document.getElementById('clearYes').addEventListener('click', () => {
+  uiClick(); board.clear(); lbView.highlight = null;
+  clearConfirm.classList.add('hidden'); clearBtn.classList.remove('hidden'); toast('Leaderboard cleared', 1.6);
+});
+document.querySelector('#scr-menu [data-act="settings"]').addEventListener('click', () => { clearConfirm.classList.add('hidden'); clearBtn.classList.remove('hidden'); });
+if (!board.persistent) setTimeout(() => toast('Browser storage unavailable — leaderboard kept in memory only', 4), 1500);
+
+// ============================================================================
 // MAIN LOOP
 // ============================================================================
 let lastT = performance.now(), simTime = 0;
@@ -2964,6 +3171,7 @@ window.__IR = {
   ready: true,
   THREE, scene, camera, renderer, settings, applyGraphics, frameStats, world, tank, game,
   get ts() { return ts; }, set ts(v) { ts = v; }, createTankState, stepTank,
+  board, celebrate, showBoardScreen,
   startRound, endRound, pauseGame, resumeGame, goMenu, roundEndListeners, toast,
   targets, resetTargets, solveAim, applyDifficultyToTargets, round, resetScore, scoreListeners,
   // spawn a shell from `from` (default: 70 m in front of the target, towards the pad) aimed at a target's hit-part centre
